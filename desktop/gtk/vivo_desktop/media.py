@@ -27,6 +27,13 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gst, GstVideo, Gtk
 
 Gst.init(None)
 RECORD_LIMIT = 16 * 1024 * 1024
+KEY_CODES = {
+    Gdk.KEY_BackSpace: 67, Gdk.KEY_Delete: 112, Gdk.KEY_KP_Delete: 112,
+    Gdk.KEY_Tab: 61, Gdk.KEY_ISO_Left_Tab: 61, Gdk.KEY_Insert: 124,
+    Gdk.KEY_Up: 19, Gdk.KEY_Down: 20, Gdk.KEY_Left: 21, Gdk.KEY_Right: 22,
+    Gdk.KEY_Home: 122, Gdk.KEY_End: 123, Gdk.KEY_Page_Up: 92, Gdk.KEY_Page_Down: 93,
+    **{getattr(Gdk, f'KEY_F{index}'): 130 + index for index in range(1, 13)},
+}
 
 
 class FramedRecords:
@@ -590,6 +597,8 @@ class MediaPanel(Gtk.Box):
             camera and self.microphone.get_active())
         self.session = session
         session.start()
+        if self.mode == 'screen':
+            self.picture.grab_focus()
         self._update_controls()
 
     def stop(self):
@@ -700,6 +709,10 @@ class MediaPanel(Gtk.Box):
             return True
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self._commit(None, '\n')
+            return True
+        android_code = KEY_CODES.get(keyval)
+        if android_code is not None:
+            self._navigate(android_code)
             return True
         return False
 

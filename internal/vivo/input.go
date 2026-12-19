@@ -32,6 +32,14 @@ type inputPosition struct {
 	Height int `json:"screen_height"`
 }
 
+func supportedKeyCode(code int) bool {
+	switch code {
+	case 3, 4, 19, 20, 21, 22, 23, 61, 66, 67, 82, 84, 92, 93, 111, 112, 122, 123, 124, 187:
+		return true
+	}
+	return code >= 131 && code <= 142
+}
+
 // EncodeInput implements the recovered Windows producer and KeyMouse serializer
 // contract. The caller must gate input on an authorized, active mirror session.
 func EncodeInput(e InputEvent, sessionID int) ([]byte, error) {
@@ -110,8 +118,8 @@ func EncodeInput(e InputEvent, sessionID int) ([]byte, error) {
 		}{1, 2, e.Text, sessionID}
 	case "key":
 		a, ok := action(false)
-		// Only navigation codes proven in the shipped converter are enabled.
-		if !ok || (e.KeyCode != 3 && e.KeyCode != 4 && e.KeyCode != 187) || e.MetaState != 0 {
+		// Allow navigation, editing and function keys proven by Android keycodes.
+		if !ok || !supportedKeyCode(e.KeyCode) || e.MetaState != 0 {
 			return nil, errors.New("unsupported key input")
 		}
 		prefix = "KEYCODE_EVENT:"

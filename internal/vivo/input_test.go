@@ -101,7 +101,7 @@ func TestEncodeInputScrollAndText(t *testing.T) {
 }
 
 func TestEncodeInputNavigation(t *testing.T) {
-	for _, key := range []int{3, 4, 187} {
+	for _, key := range []int{3, 4, 67, 112, 187} {
 		for action, wire := range map[string]int{"down": 0, "up": 1} {
 			data, err := EncodeInput(InputEvent{Kind: "key", Action: action, KeyCode: key}, 0)
 			if err != nil {

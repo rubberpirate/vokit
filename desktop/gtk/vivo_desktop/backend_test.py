@@ -85,11 +85,116 @@ class BackendTests(unittest.TestCase):
     def test_pair_events_and_receive_folder_survive_spaces(self):
         backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"control_connected","count":len(sys.argv)}),flush=True)\n'))
         events = []
-        value, error = self.wait(lambda done: backend.pair("192.168.1.12", True, str(self.root / "Receive files"), False, False, events.append, lambda code: done({"exit":code},None)))
-        self.assertIsNone(error)
-        self.assertEqual(value["exit"], 0)
-        self.assertEqual(events[0]["stage"], "control_connected")
-        backend.close()
+        try:
+            value, error = self.wait(lambda done: backend.pair("192.168.1.12", True, str(self.root / "Receive files"), False, False, events.append, lambda code: done({"exit":code},None)))
+            self.assertIsNone(error)
+            self.assertEqual(value["exit"], 0)
+            self.assertEqual(events[0]["stage"], "control_connected")
+        finally:
+            backend.close()
+
+    def test_pair_passes_remember_and_resume_flags(self):
+        backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"arguments","resume":"--resume" in sys.argv,"remember":"--remember" in sys.argv}),flush=True)\n'))
+        events = []
+        try:
+            value, error = self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit":code},None), resume=True))
+            self.assertIsNone(error)
+            self.assertEqual(events[0]["stage"], "arguments")
+            self.assertTrue(events[0]["resume"])
+            self.assertFalse(events[0]["remember"])
+            self.assertEqual(value["exit"], 0)
+            events.clear()
+            value, error = self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit":code},None), remember=False))
+            self.assertIsNone(error)
+            self.assertFalse(events[0]["remember"])
+        finally:
+            backend.close()
+
+    def test_remembered_metadata_is_safe_and_private(self):
+        backend = Backend("/bin/false")
+        old = os.environ.get("XDG_DATA_HOME")
+        os.environ["XDG_DATA_HOME"] = str(self.root / "data")
+        try:
+            directory = self.root / "data" / "vivo-office-kit" / "pairing"
+            directory.mkdir(mode=0o700, parents=True)
+            path = directory / "remembered.json"
+            record = {"version": 1, "pc_id": "pc", "phone_ip": "192.168.1.20", "local_ip": "192.168.1.2",
+                      "token": "a" * 64, "device_id": "phone", "ble_id": "", "first_use": True,
+                      "pin": "", "device_name": "My phone"}
+            path.write_text(json.dumps(record))
+            path.chmod(0o600)
+            self.assertEqual(backend.remembered(), {"phone_ip": "192.168.1.20", "device_name": "My phone"})
+            path.chmod(0o644)
+            self.assertIsNone(backend.remembered())
+        finally:
+            if old is None: os.environ.pop("XDG_DATA_HOME", None)
+            else: os.environ["XDG_DATA_HOME"] = old
+            backend.close()
+
+    def test_transport_loss_retries_with_resume(self):
+        root = self.root
+        class PadBackend(Backend):
+            def state_dir(self):
+                return root
+            def remembered(self):
+                path = root / "remembered.json"
+                return {"phone_ip": "192.168.1.20"} if path.exists() else None
+            def _forget_remembered(self):
+                (root / "remembered.json").unlink(missing_ok=True)
+        backend = PadBackend(self.cli('''import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+record = root / "remembered.json"
+if "--forget-remembered" in sys.argv:
+    record.unlink(missing_ok=True)
+    raise SystemExit(0)
+with (root / "attempts").open("a") as log: log.write(json.dumps(sys.argv[1:]) + "\\n")
+record.write_text(json.dumps({"version":1,"phone_ip":"192.168.1.20","device_name":"Phone","token":"a"*64,"first_use":True}))
+record.chmod(0o600)
+print(json.dumps({"stage":"control_connected"}), flush=True)
+if "--resume" in sys.argv:
+    record.unlink(missing_ok=True)
+raise SystemExit(1)
+'''))
+        backend.retry_delay = lambda attempt: .01
+        events = []
+        try:
+            self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit": code}, None)))
+            attempts = [json.loads(line) for line in (self.root / "attempts").read_text().splitlines()]
+            self.assertEqual(len(attempts), 2)
+            self.assertNotIn("--resume", attempts[0])
+            self.assertIn("--resume", attempts[1])
+            self.assertIn("reconnect_wait", [event["stage"] for event in events])
+        finally:
+            backend.close()
+
+    def test_authorization_rejection_forgets_saved_phone(self):
+        root = self.root
+        class PadBackend(Backend):
+            def state_dir(self):
+                return root
+            def remembered(self):
+                path = root / "remembered.json"
+                return {"phone_ip": "192.168.1.20"} if path.exists() else None
+            def _forget_remembered(self):
+                (root / "remembered.json").unlink(missing_ok=True)
+        backend = PadBackend(self.cli('''import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+record = root / "remembered.json"
+if "--forget-remembered" in sys.argv:
+    record.unlink(missing_ok=True)
+    raise SystemExit(0)
+record.write_text("{}")
+record.chmod(0o600)
+print(json.dumps({"stage":"reconnect_failed","code":"pairing_required"}), flush=True)
+raise SystemExit(1)
+'''))
+        events = []
+        try:
+            self.wait(lambda done: backend.pair("", True, str(self.root), False, False, events.append, lambda code: done({"exit": code}, None), resume=True))
+            self.assertIn("reconnect_pairing_required", [event["stage"] for event in events])
+            self.assertIsNone(backend.remembered())
+        finally:
+            backend.close()
 
 
 class TransferBoundaryTests(unittest.TestCase):
@@ -166,7 +271,9 @@ class BatchDispatchTests(unittest.TestCase):
     def test_connect_opens_pairing_without_ip_or_trust_toggle(self):
         from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
         class Backend(_TestBackend):
-            def pair(self, *args): self.pair_arguments = args
+            def pair(self, *args, **kwargs):
+                self.pair_arguments = args
+                self.pair_options = kwargs
         backend = Backend()
         app = Adw.Application(application_id="org.vokit.QRConnectTest")
         settings = _TestSettings()
@@ -180,7 +287,40 @@ class BatchDispatchTests(unittest.TestCase):
             self.assertTrue(window.owned)
             self.assertEqual(backend.pair_arguments[0], "")
             self.assertTrue(backend.pair_arguments[1])
+            self.assertFalse(backend.pair_options["resume"])
+            self.assertTrue(backend.pair_options["remember"])
             self.assertNotIn("trust", settings.values)
+        finally:
+            window.shutdown()
+            window.destroy()
+            backend.close()
+
+    def test_startup_auto_reconnects_remembered_phone_once(self):
+        from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
+        class Backend(_TestBackend):
+            def __init__(self):
+                super().__init__()
+                self.pairs = []
+            def remembered(self):
+                return {"phone_ip": "192.168.1.20", "device_name": "Phone"}
+            def pair(self, *args, **kwargs):
+                self.pairs.append((args, kwargs))
+            def call(self, args, done):
+                if args[0] == "native-status":
+                    GLib.idle_add(lambda: done(None, "offline") or False)
+                    return None
+                return super().call(args, done)
+        backend = Backend()
+        app = Adw.Application(application_id="org.vokit.StartupResumeTest")
+        app.backend, app.settings = backend, _TestSettings()
+        app.register(None)
+        window = OfficeWindow(app)
+        try:
+            self.assertTrue(self.spin(lambda: len(backend.pairs) == 1))
+            self.assertTrue(backend.pairs[0][1]["resume"])
+            window._poll_status()
+            self.assertTrue(self.spin(lambda: not window.polling))
+            self.assertEqual(len(backend.pairs), 1)
         finally:
             window.shutdown()
             window.destroy()

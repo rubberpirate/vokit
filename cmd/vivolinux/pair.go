@@ -38,6 +38,7 @@ type pairOptions struct {
 	nativeSocket              string
 	fileAccess, mirror        bool
 	persistent                bool
+	remember, resume, forget  bool
 }
 
 func privateAddress(value string) (netip.Addr, error) {
@@ -74,11 +75,17 @@ func parsePairOptions(args []string) (pairOptions, error) {
 	flags.BoolVar(&options.fileAccess, "file-access", false, "request phone file access for commands on the active session")
 	flags.BoolVar(&options.mirror, "mirror-native", false, "experimental native video-only H.264 preview using ffplay")
 	flags.BoolVar(&options.persistent, "persistent", false, "keep the authorized session running until stopped or disconnected")
+	flags.BoolVar(&options.remember, "remember", false, "remember this explicitly authorized phone for automatic reconnection")
+	flags.BoolVar(&options.resume, "resume", false, "reconnect the last remembered phone without creating a QR")
+	flags.BoolVar(&options.forget, "forget-remembered", false, "remove remembered phone authorization and exit")
 	if err := flags.Parse(args); err != nil {
 		return options, err
 	}
 	if flags.NArg() != 0 {
 		return options, errors.New("pair takes flags only")
+	}
+	if options.resume && options.forget {
+		return options, errors.New("resume and forget-remembered cannot be combined")
 	}
 	if options.duration <= 0 || options.duration > 24*time.Hour {
 		return options, errors.New("duration must be greater than zero and at most 24h")
@@ -140,6 +147,26 @@ func localLANIP() (string, error) {
 	return "", errors.New("no private IPv4 LAN address found; specify --local-ip")
 }
 
+func localLANIPFor(phone netip.Addr) (string, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return "", errors.New("cannot enumerate LAN interfaces; specify --local-ip")
+	}
+	for _, device := range interfaces {
+		if device.Flags&net.FlagUp == 0 || device.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, _ := device.Addrs()
+		for _, value := range addresses {
+			prefix, err := netip.ParsePrefix(value.String())
+			if err == nil && prefix.Addr().Is4() && prefix.Addr().IsPrivate() && prefix.Contains(phone) {
+				return prefix.Addr().String(), nil
+			}
+		}
+	}
+	return "", errors.New("phone is not on a local private IPv4 network")
+}
+
 // The URI is secret input on stdin, never a process argument or diagnostic string.
 func writeQR(ctx context.Context, uri, path string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
@@ -169,7 +196,7 @@ func writeQR(ctx context.Context, uri, path string) error {
 	return nil
 }
 
-func runPair(ctx context.Context, args []string) error {
+func runPair(ctx context.Context, args []string) (resultErr error) {
 	options, err := parsePairOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -177,7 +204,40 @@ func runPair(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := exec.LookPath("qrencode"); err != nil {
+	callerContext := ctx
+	defer func() {
+		if options.resume && resultErr != nil && callerContext.Err() == nil {
+			code := "retry"
+			if errors.Is(resultErr, errPairingRequired) || vivo.NeedsPairing(resultErr) {
+				code = "pairing_required"
+			}
+			_ = json.NewEncoder(os.Stdout).Encode(vivo.Event{Time: time.Now().UTC(), Stage: "reconnect_failed", Code: code})
+		}
+	}()
+	if options.forget {
+		if err := forgetRemembered(options.stateDir); err != nil {
+			return err
+		}
+		return printJSON(map[string]bool{"forgotten": true})
+	}
+	var saved rememberedPhone
+	if options.resume {
+		if _, err := vivo.LoadIdentity(options.stateDir); err != nil {
+			return errPairingRequired
+		}
+		saved, err = readRemembered(options.stateDir)
+		if err != nil {
+			return errPairingRequired
+		}
+		if options.phone.IsValid() && saved.PhoneIP != options.phone.String() {
+			return errPairingRequired
+		}
+		if options.pin != "" && (saved.FirstUse || options.pin != saved.Pin) {
+			return errPairingRequired
+		}
+		options.trustScanned, options.pin = saved.FirstUse, saved.Pin
+	}
+	if _, err := exec.LookPath("qrencode"); err != nil && !options.resume {
 		return errors.New("install qrencode before starting native QR pairing")
 	}
 	if options.mirror {
@@ -201,9 +261,16 @@ func runPair(ctx context.Context, args []string) error {
 		defer bridge.Close()
 	}
 	if options.localIP == "" {
-		options.localIP, err = localLANIP()
-		if err != nil {
-			return err
+		if options.resume {
+			if address, parseErr := netip.ParseAddr(saved.PhoneIP); parseErr == nil {
+				options.localIP, _ = localLANIPFor(address)
+			}
+		}
+		if options.localIP == "" {
+			options.localIP, err = localLANIP()
+			if err != nil {
+				return err
+			}
 		}
 	}
 	id, err := vivo.LoadIdentity(options.stateDir)
@@ -218,9 +285,14 @@ func runPair(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cloud, err := vivo.NewRendezvous(vivo.IndiaGateway, id, nil)
-	if err != nil {
-		return err
+	if options.resume {
+		if _, err := rememberedSession(saved, session); err != nil {
+			return err
+		}
+	} else if options.remember {
+		if err := forgetRemembered(options.stateDir); err != nil {
+			return err
+		}
 	}
 	dir, err := os.MkdirTemp(options.stateDir, "scan-")
 	if err != nil {
@@ -249,24 +321,36 @@ func runPair(ctx context.Context, args []string) error {
 	}
 	stage := func(name string) { emit(vivo.Event{Time: time.Now().UTC(), Stage: name}) }
 	fmt.Fprintln(os.Stderr, "Native QR pairing test. Event log:", filepath.Join(dir, "events.jsonl"))
-	if err := cloud.Begin(ctx, session); err != nil {
-		return err
-	}
-	uri, err := session.QR(vivo.IndiaGateway)
-	if err != nil {
-		return err
-	}
-	qrPath := filepath.Join(dir, "qr.png")
-	if err := writeQR(ctx, uri, qrPath); err != nil {
-		return err
-	}
-	defer os.Remove(qrPath) // Pairing tokens are not retained after this attempt.
-	fmt.Fprintln(os.Stderr, "Scan this image using the phone's Office Kit scanner:", qrPath)
-	fmt.Fprintln(os.Stderr, "QR expires:", session.ExpiresAt.Format(time.RFC3339))
-	emit(vivo.Event{Time: time.Now().UTC(), Stage: "qr_ready", QRPath: qrPath})
-	peer, err := cloud.Wait(ctx, session)
-	if err != nil {
-		return err
+	var cloud *vivo.Rendezvous
+	var uri string
+	var peer vivo.Peer
+	if options.resume {
+		stage("reconnect_attempt")
+		address, _ := netip.ParseAddr(saved.PhoneIP)
+		peer = vivo.Peer{Addresses: []netip.Addr{address}}
+	} else {
+		cloud, err = vivo.NewRendezvous(vivo.IndiaGateway, id, nil)
+		if err == nil {
+			err = cloud.Begin(ctx, session)
+		}
+		if err == nil {
+			uri, err = session.QR(vivo.IndiaGateway)
+		}
+		if err != nil {
+			return err
+		}
+		qrPath := filepath.Join(dir, "qr.png")
+		if err := writeQR(ctx, uri, qrPath); err != nil {
+			return err
+		}
+		defer os.Remove(qrPath) // Pairing tokens are not retained after this attempt.
+		fmt.Fprintln(os.Stderr, "Scan this image using the phone's Office Kit scanner:", qrPath)
+		fmt.Fprintln(os.Stderr, "QR expires:", session.ExpiresAt.Format(time.RFC3339))
+		emit(vivo.Event{Time: time.Now().UTC(), Stage: "qr_ready", QRPath: qrPath})
+		peer, err = cloud.Wait(ctx, session)
+		if err != nil {
+			return err
+		}
 	}
 	if peer.ConnectionID != "" {
 		session.ConnectionID = peer.ConnectionID
@@ -299,6 +383,10 @@ func runPair(ctx context.Context, args []string) error {
 			stage("scanned_phone_certificate_pinned")
 		}
 		if err == nil {
+			if options.resume && !saved.samePhone(session) {
+				candidate.Close()
+				return errPairingRequired
+			}
 			client = candidate
 			phoneAddress = address
 			break
@@ -444,6 +532,16 @@ func runPair(ctx context.Context, args []string) error {
 	}
 	features.Connected = func() {
 		connected.Store(true)
+		if options.remember || options.resume {
+			record := rememberedPhone{Version: 1, PCID: session.Identity.DeviceID, PhoneIP: phoneAddress.String(), LocalIP: options.localIP,
+				Token: session.Token, DeviceID: session.PhoneDeviceID, BleID: session.PhoneBleID,
+				FirstUse: options.trustScanned, Pin: options.pin, DeviceName: session.DeviceName}
+			if saveRemembered(options.stateDir, record) != nil {
+				stage("reconnect_unavailable")
+			} else {
+				stage("phone_remembered")
+			}
+		}
 		if options.notifications {
 			if bridge.Notify(testCtx, "connected") != nil {
 				stage("notification_unavailable")

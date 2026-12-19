@@ -149,6 +149,8 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.event_connected = False
         self.external_session = False
         self.owned = False
+        self.reconnecting = False
+        self.startup_resume_checked = False
         self.shutting_down = False
         self.category = "recent"
         self.directory = "/storage/emulated/0/Download"
@@ -548,6 +550,11 @@ class OfficeWindow(Adw.ApplicationWindow):
             subtitle="Forward phone notifications to this desktop. Applies after reconnecting.", active=bool(self.preferences.get("notifications", True)))
         connection.add(self.clipboard_switch)
         connection.add(self.notification_switch)
+        self.reconnect_switch = Adw.SwitchRow(title="Reconnect automatically",
+            subtitle="Remember the paired phone after VOkit restarts. Manual disconnect forgets the saved pairing.",
+            active=bool(self.preferences.get("auto_reconnect", True)))
+        self.reconnect_switch.connect("notify::active", self._reconnect_changed)
+        connection.add(self.reconnect_switch)
         self.phone_entry.connect("notify::text", lambda *_: self._save_preferences())
         self.clipboard_switch.connect("notify::active", lambda *_: self._save_preferences())
         self.notification_switch.connect("notify::active", lambda *_: self._save_preferences())
@@ -1004,6 +1011,12 @@ class OfficeWindow(Adw.ApplicationWindow):
             if self.shutting_down:
                 return
             was_connected = self.connected
+            if not self.startup_resume_checked:
+                self.startup_resume_checked = True
+                if (not self.owned and not isinstance(result, dict) and self.reconnect_switch.get_active()
+                        and hasattr(self.backend, "remembered")):
+                    if self.backend.remembered():
+                        self._start_pair(resume=True)
             if error or not isinstance(result, dict):
                 self.connected = bool(self.owned and self.event_connected)
                 self.external_session = False
@@ -1023,7 +1036,9 @@ class OfficeWindow(Adw.ApplicationWindow):
                         else "Connected · Reconnect to enable incoming files")
                 else:
                     self.connection_status.set_text("Waiting for your phone…" if self.owned else "Connect your phone to get started")
-            if not self.connected and self.pending_sends:
+            if not self.connected and self.reconnecting:
+                self.connection_status.set_text("Reconnecting to the remembered phone…")
+            if not self.connected and self.pending_sends and not self.reconnecting:
                 self.connection_status.set_text(f"Connect your phone to send {len(self.pending_sends)} queued files")
             if was_connected and not self.connected:
                 self.generation += 1
@@ -1072,9 +1087,12 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.backend.disconnect()
             self.connection_status.set_text("Disconnecting…")
         else:
-            self._start_pair()
+            if self.reconnect_switch.get_active() and hasattr(self.backend, "remembered") and self.backend.remembered():
+                self._start_pair(resume=True)
+            else:
+                self._start_pair()
 
-    def _start_pair(self):
+    def _start_pair(self, resume=False):
         if self.owned or self.external_session:
             self.connection_status.set_text("Use the existing connection, or disconnect its owner before pairing again.")
             return
@@ -1094,14 +1112,17 @@ class OfficeWindow(Adw.ApplicationWindow):
         self._save_preferences()
         self.active_receive_directory = receive
         self.event_connected = False
-        self.connection_status.set_text("Creating a pairing QR…")
+        self.reconnecting = resume
+        self.connection_status.set_text("Reconnecting to the remembered phone…" if resume else "Creating a pairing QR…")
         self.owned = True
         try:
             self.backend.pair(phone, True, receive,
                 self.clipboard_switch.get_active(), self.notification_switch.get_active(),
-                self._pair_event, self._pair_exited)
-        except (OSError, RuntimeError, ValueError):
+                self._pair_event, self._pair_exited, resume=resume,
+                remember=self.reconnect_switch.get_active())
+        except (OSError, RuntimeError, ValueError, TypeError):
             self.owned = False
+            self.reconnecting = False
             self.connection_status.set_text("The connection could not start. Check the installed backend.")
         self._update_controls()
 
@@ -1109,7 +1130,20 @@ class OfficeWindow(Adw.ApplicationWindow):
         if self.shutting_down or not isinstance(event, dict):
             return
         stage = event.get("stage")
-        if stage == "qr_ready":
+        if stage in ("reconnect_attempt", "reconnect_wait"):
+            self.reconnecting = True
+            self.event_connected = False
+            message = (f"Reconnecting in {event.get('count', 5)} seconds…" if stage == "reconnect_wait"
+                       else "Reconnecting to the remembered phone…")
+            self.connection_status.set_text(message)
+        elif stage == "reconnect_pairing_required" or (stage == "reconnect_failed" and event.get("code") == "pairing_required"):
+            self.reconnecting = False
+            self.connection_status.set_text("Connect phone to scan a new pairing QR.")
+            self.receipt.set_text("Saved phone authorization expired or changed. Scan a new QR to connect again.")
+        elif stage == "reconnect_unavailable":
+            self.receipt.set_text("This phone did not provide a stable identity; scan a new QR to reconnect.")
+        elif stage == "qr_ready":
+            self.reconnecting = False
             path = event.get("qr_path", "")
             if not private_regular(path, 2 * 1024 * 1024):
                 self.connection_status.set_text("The pairing QR is unavailable. Reconnect and try again.")
@@ -1130,6 +1164,7 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.qr_dialog.present(self)
             self.connection_status.set_text("Scan the QR, then approve the connection on your phone")
         elif stage == "control_connected":
+            self.reconnecting = False
             self.event_connected = True
             self._navigate("files")
             if self.qr_dialog:
@@ -1150,6 +1185,7 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.receipt.set_text("Approve file access in Office Kit on the phone to browse and transfer files.")
 
     def _pair_exited(self, *_args):
+        self.reconnecting = False
         self.owned = self.event_connected = False
         if self.qr_dialog:
             self.qr_dialog.close()
@@ -1179,9 +1215,18 @@ class OfficeWindow(Adw.ApplicationWindow):
         for key, value in (("manual_phone", self.phone_entry.get_text().strip()),
                            ("receive_dir", self.receive_entry.get_text().strip()),
                            ("clipboard", self.clipboard_switch.get_active()),
-                           ("notifications", self.notification_switch.get_active())):
+                           ("notifications", self.notification_switch.get_active()),
+                           ("auto_reconnect", self.reconnect_switch.get_active())):
             self.preferences.set(key, value)
         self.preferences.save()
+
+    def _reconnect_changed(self, current, _param):
+        self.preferences.set("auto_reconnect", current.get_active())
+        self.preferences.save()
+        if hasattr(self.backend, "set_auto_reconnect"):
+            self.backend.set_auto_reconnect(current.get_active())
+        if not current.get_active() and self.reconnecting:
+            self.backend.disconnect()
 
     def _theme_changed(self, current, _param):
         theme = ("dark", "system", "light")[current.get_selected()]

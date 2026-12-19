@@ -107,7 +107,7 @@ class NativeMediaTests(unittest.TestCase):
                     decoder.close()
 
     def test_camera_controls_and_always_active_screen_input(self):
-        from .media import Adw, Gtk, MediaPanel, MirrorWindow
+        from .media import Adw, Gdk, Gtk, MediaPanel, MirrorWindow
         Adw.init()
         backend = SimpleNamespace(media_socket='/tmp/not-used')
         camera = MediaPanel(backend)
@@ -129,8 +129,12 @@ class NativeMediaTests(unittest.TestCase):
         screen._navigate(187)
         screen._navigate(3)
         screen._navigate(4)
+        self.assertTrue(screen._key(None, Gdk.KEY_BackSpace, 0, 0))
+        self.assertTrue(screen._key(None, Gdk.KEY_Delete, 0, 0))
+        self.assertTrue(screen._key(None, Gdk.KEY_Tab, 0, 0))
+        self.assertTrue(screen._key(None, Gdk.KEY_Left, 0, 0))
         screen._commit(None, 'hello')
-        self.assertEqual([event['keycode'] for event in inputs if event['kind'] == 'key'], [187, 187, 3, 3, 4, 4])
+        self.assertEqual([event['keycode'] for event in inputs if event['kind'] == 'key'], [187, 187, 3, 3, 4, 4, 67, 67, 112, 112, 61, 61, 21, 21])
         self.assertEqual(inputs[-1], {'kind':'text', 'text':'hello'})
         app = Adw.Application(application_id='org.vivo.MediaTest')
         app.register(None)

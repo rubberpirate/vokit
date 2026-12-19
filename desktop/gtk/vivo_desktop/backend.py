@@ -28,7 +28,7 @@ def deliver(callback, *args):
 
 
 class Settings:
-    KEYS = {"phone", "manual_phone", "receive_dir", "clipboard", "notifications", "theme", "window_width", "window_height", "list_mode"}
+    KEYS = {"phone", "manual_phone", "receive_dir", "clipboard", "notifications", "auto_reconnect", "theme", "window_width", "window_height", "list_mode"}
 
     def __init__(self, path=None):
         self.path = Path(path) if path else Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home()/".config"))) / "vivo-office-kit/preferences.json"
@@ -81,6 +81,7 @@ class ProcessHandle:
         self.process = None
         self.cancelled = threading.Event()
         self.finished = threading.Event()
+        self.forget_remembered = False
 
     @property
     def active(self):
@@ -128,7 +129,7 @@ class Backend:
         return process
 
     @staticmethod
-    def _read(handle, timeout, limit, event=None):
+    def _read(handle, timeout, limit, event=None, observe=None):
         process = handle.process
         result, pending = bytearray(), bytearray()
         deadline = time.monotonic()+timeout
@@ -152,6 +153,7 @@ class Backend:
                         if len(line)>limit: raise RuntimeError("Event exceeded its safety limit.")
                         value = json.loads(line)
                         if not isinstance(value,dict): raise RuntimeError("Invalid connection event.")
+                        if observe: observe(value)
                         deliver(event, value)
                     if len(pending)>limit: raise RuntimeError("Event exceeded its safety limit.")
         return bytes(result)
@@ -194,35 +196,107 @@ class Backend:
         self.pool.submit(work)
         return handle
 
-    def pair(self, phone, trust, receive_dir, clipboard, notifications, on_event, on_exit):
+    @staticmethod
+    def state_dir():
+        return Path(os.environ.get("XDG_DATA_HOME", str(Path.home()/".local/share"))) / "vivo-office-kit/pairing"
+
+    def remembered(self):
+        """Return only non-secret routing metadata from a private saved record."""
+        try:
+            fd = os.open(self.state_dir()/"remembered.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384:
+                    return None
+                value = json.loads(stream.read(16385))
+            if (isinstance(value, dict) and value.get("version") == 1
+                    and isinstance(value.get("phone_ip"), str) and isinstance(value.get("device_name", ""), str)
+                    and isinstance(value.get("token"), str) and len(value["token"]) == 64
+                    and all(char in "0123456789abcdefABCDEF" for char in value["token"])
+                    and isinstance(value.get("first_use"), bool)
+                    and (value["first_use"] and value.get("pin", "") == ""
+                         or not value["first_use"] and isinstance(value.get("pin"), str) and len(value["pin"]) == 64
+                         and all(char in "0123456789abcdefABCDEF" for char in value["pin"]))):
+                return {"phone_ip": value["phone_ip"], "device_name": value.get("device_name", "")}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return None
+
+    def _forget_remembered(self):
+        try:
+            subprocess.run([self.cli_path, "pair", "--forget-remembered", "--state-dir", str(self.state_dir())],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    @staticmethod
+    def retry_delay(attempt):
+        return min(60, 5 * 2 ** min(max(0, attempt - 1), 4))
+
+    def pair(self, phone, trust, receive_dir, clipboard, notifications, on_event, on_exit, resume=False, remember=True):
         if self.owned: return self.pair_process
         handle = ProcessHandle()
         self.pair_process = handle
-        args = ["pair","--persistent","--receive-dir",str(receive_dir),"--state-dir",str(Path(os.environ.get("XDG_DATA_HOME",str(Path.home()/".local/share")))/"vivo-office-kit/pairing")]
+        args = ["pair","--persistent","--receive-dir",str(receive_dir),"--state-dir",str(self.state_dir())]
         if phone: args.extend(["--phone", phone])
         if trust: args.append("--trust-scanned-phone")
         if clipboard: args.append("--clipboard")
         if notifications: args.append("--notifications")
+        if resume: args.append("--resume")
+        elif remember: args.append("--remember")
         def work():
-            code = 1
+            code, attempt = 1, 0
             try:
-                process = self._spawn(handle, args)
-                self._read(handle, 365*24*3600, EVENT_LIMIT, on_event)
-                code = process.wait(timeout=2)
+                while not handle.cancelled.is_set() and not self.closed:
+                    observed = {"connected": False, "pairing_required": False}
+                    def observe(value):
+                        if value.get("stage") == "control_connected": observed["connected"] = True
+                        if value.get("stage") == "reconnect_failed" and value.get("code") == "pairing_required":
+                            observed["pairing_required"] = True
+                    process = self._spawn(handle, args)
+                    self._read(handle, 365*24*3600, EVENT_LIMIT, on_event, observe)
+                    code = process.wait(timeout=2)
+                    process.stdout.close()
+                    if handle.cancelled.is_set() or self.closed: break
+                    if observed["pairing_required"]:
+                        self._forget_remembered()
+                        deliver(on_event, {"stage": "reconnect_pairing_required"})
+                        break
+                    if "--resume" not in args:
+                        if not observed["connected"] or self.remembered() is None:
+                            break
+                        attempt = 0
+                    if self.remembered() is None:
+                        break
+                    attempt += 1
+                    delay = self.retry_delay(attempt)
+                    deliver(on_event, {"stage": "reconnect_wait", "count": delay})
+                    if handle.cancelled.wait(delay) or self.closed: break
+                    if "--resume" not in args: args.append("--resume")
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 pass
             finally:
+                if handle.forget_remembered: self._forget_remembered()
                 self._finish(handle)
                 deliver(on_exit, code)
         threading.Thread(target=work, daemon=True, name="vivo-pair").start()
         return handle
 
-    def disconnect(self):
-        if self.pair_process: self.pair_process.terminate()
+    def disconnect(self, forget=True):
+        handle = self.pair_process
+        if handle and handle.active:
+            if forget: handle.forget_remembered = True
+            handle.terminate()
+        elif forget:
+            self._forget_remembered()
+
+    def set_auto_reconnect(self, enabled):
+        if not enabled:
+            self._forget_remembered()
 
     def close(self):
         self.closed = True
-        self.disconnect()
+        self.disconnect(forget=False)
         with self.lock: handles = list(self.handles)
         for handle in handles: handle.terminate()
         self.pool.shutdown(wait=False, cancel_futures=True)

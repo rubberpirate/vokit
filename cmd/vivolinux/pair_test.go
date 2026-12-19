@@ -31,6 +31,13 @@ func TestPairRejectsInvalidOptionsBeforeNetwork(t *testing.T) {
 	if err != nil || !options.trustScanned || options.phone.IsValid() {
 		t.Fatal("explicit first-use policy rejected", err)
 	}
+	options, err = parsePairOptions([]string{"--resume", "--state-dir", "/tmp/private"})
+	if err != nil || !options.resume || options.remember {
+		t.Fatal("resume options rejected", err)
+	}
+	if _, err := parsePairOptions([]string{"--resume", "--forget-remembered"}); err == nil {
+		t.Fatal("combined resume/forget options accepted")
+	}
 }
 
 func TestQRIsPrivatePNGAndDoesNotOverwrite(t *testing.T) {
