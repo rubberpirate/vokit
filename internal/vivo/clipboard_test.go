@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+func TestDesktopPermissionReadsPcModeAuthAndContinue(t *testing.T) {
+	for _, test := range []struct {
+		wire    string
+		allowed bool
+		ok      bool
+	}{
+		{`pc_mode_authrity:{"auth":1}`, true, true},
+		{`pc_mode_authrity:{"auth":"1"}`, true, true},
+		{`pc_mode_authrity:{"auth":0}`, false, true},
+		{`CONTINUE_OPEN_PC_MODE:{"ok":true}`, true, true},
+		{`CONTINUE_OPEN_PC_MODE:cancel`, false, true},
+		{`res_authrity:{"auth":1}`, false, false},
+	} {
+		allowed, ok := desktopPermission([]byte(test.wire))
+		if allowed != test.allowed || ok != test.ok {
+			t.Fatalf("%s: allowed=%v ok=%v", test.wire, allowed, ok)
+		}
+	}
+}
+
 func TestClipboardWireVariantsAndBounds(t *testing.T) {
 	for _, test := range []struct{ wire, want string }{
 		{"CLIPBOARD_TEXT:Hello नमस्ते\n:a", "Hello नमस्ते\n:a"},

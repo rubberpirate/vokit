@@ -29,7 +29,7 @@ type MediaRequest struct {
 }
 
 func validMediaRequest(r MediaRequest) bool {
-	if r.Source == "screen" {
+	if r.Source == "screen" || r.Source == "desktop" {
 		return r.Facing == "" && r.Quality == "" && !r.AudioProbe && !r.Microphone
 	}
 	return r.Source == "camera" && (r.Facing == "front" || r.Facing == "rear") && (r.Quality == "" || r.Quality == "720p" || r.Quality == "1080p")
@@ -104,13 +104,23 @@ func ServeMediaReady(ctx context.Context, socket string, handler func(context.Co
 	acquire := func(source string) bool {
 		sourceMu.Lock()
 		defer sourceMu.Unlock()
+		if source == "desktop" {
+			source = "screen"
+		}
 		if sources[source] {
 			return false
 		}
 		sources[source] = true
 		return true
 	}
-	release := func(source string) { sourceMu.Lock(); delete(sources, source); sourceMu.Unlock() }
+	release := func(source string) {
+		if source == "desktop" {
+			source = "screen"
+		}
+		sourceMu.Lock()
+		delete(sources, source)
+		sourceMu.Unlock()
+	}
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer func() { stop(); listener.Close(); workers.Wait() }()
 	for {

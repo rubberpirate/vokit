@@ -135,14 +135,17 @@ func LoadIdentity(dir string) (Identity, error) {
 }
 
 type Session struct {
-	Identity     Identity
-	HostName     string
-	Token        string
-	SID          string
-	ConnectionID string
-	StorageRoot  string `json:"-"`
-	DeviceName   string `json:"-"`
-	ExpiresAt    time.Time
+	Region        Region
+	Identity      Identity
+	HostName      string
+	Token         string
+	SID           string
+	ConnectionID  string
+	StorageRoot   string `json:"-"`
+	DeviceName    string `json:"-"`
+	ExpiresAt     time.Time
+	AutoConnect   bool   `json:"-"`
+	AccountOpenID string `json:"-"`
 }
 
 func NewSession(identity Identity, hostname, localIP string) (*Session, error) {
@@ -182,7 +185,7 @@ func (s *Session) QR(base string) (string, error) {
 	}
 	q := url.Values{"s": {s.SID}, "f": {"pc"}, "t": {s.Token}, "u": {""}, "d": {name}, "mac": {""}, "ls": {"false"}, "pb": {"0"}, "id": {s.Identity.DeviceID}}
 	u.RawQuery = q.Encode()
-	return "pcsuite:" + strings.TrimPrefix(u.String(), "https://"), nil
+	return s.Region.qrURI(u.String()), nil
 }
 
 func EncryptPID(encodedKey, deviceID string) (string, error) {

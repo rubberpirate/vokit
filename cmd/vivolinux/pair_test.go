@@ -18,6 +18,7 @@ func TestPairRejectsInvalidOptionsBeforeNetwork(t *testing.T) {
 		{"--phone", "::ffff:10.1.2.3%wlan0"},
 		{"--receive-dir", "relative"}, {"--receive-dir", "/"}, {"--receive-dir", "/tmp/../unsafe"},
 		{"--phone", "10.1.2.3", "--trust-scanned-phone", "--phone-cert-sha256", strings.Repeat("a", 64)},
+		{"--region", "mars"},
 	} {
 		if _, err := parsePairOptions(args); err == nil {
 			t.Fatalf("accepted invalid options %q", args)
@@ -30,6 +31,10 @@ func TestPairRejectsInvalidOptionsBeforeNetwork(t *testing.T) {
 	options, err = parsePairOptions([]string{"--trust-scanned-phone"})
 	if err != nil || !options.trustScanned || options.phone.IsValid() {
 		t.Fatal("explicit first-use policy rejected", err)
+	}
+	options, err = parsePairOptions([]string{"--account", "--region", "china"})
+	if err != nil || !options.account || options.region != "china" {
+		t.Fatal("account LAN options rejected", err)
 	}
 }
 

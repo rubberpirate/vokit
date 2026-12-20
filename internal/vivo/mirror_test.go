@@ -156,3 +156,41 @@ func TestInteractiveMirrorTimingAndInputUseControlChannel(t *testing.T) {
 		t.Fatal("interactive video or derived timing was not delivered")
 	}
 }
+
+func TestDesktopMirrorStartsPcModeSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	got := make(chan map[string]any, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"v1.hc.vivo.com.cn"}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if r.URL.Path == "/mirror/control" {
+			_, _, _ = conn.Read(ctx)
+			return
+		}
+		_, data, err := conn.Read(ctx)
+		if err != nil || !strings.HasPrefix(string(data), "SCREEN_START:") {
+			t.Error("desktop start contract")
+			return
+		}
+		var settings map[string]any
+		_ = json.Unmarshal(data[len("SCREEN_START:"):], &settings)
+		got <- settings
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`DEVICE_INFO:{"mime_type":"video/avc","sessionId":1,"video_width":2880,"video_height":1620}`))
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer server.Close()
+	var output bytes.Buffer
+	_ = mirrorVideoOptions(ctx, &Session{Token: "fixture-token"}, server.URL, true, "", &output, MirrorOptions{Desktop: true, MaxSize: 2880}, nil)
+	select {
+	case settings := <-got:
+		if settings["mirror_type"] != float64(1) || settings["app_package_name"] != "" || settings["pc_version"] != "7.0.6" || settings["video_width"] != float64(2880) || settings["video_height"] != float64(1620) {
+			t.Fatalf("desktop start fields: %#v", settings)
+		}
+	case <-ctx.Done():
+		t.Fatal("desktop SCREEN_START missing")
+	}
+}

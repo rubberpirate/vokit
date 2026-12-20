@@ -38,6 +38,8 @@ type pairOptions struct {
 	nativeSocket              string
 	fileAccess, mirror        bool
 	persistent                bool
+	region                    vivo.Region
+	account                   bool
 }
 
 func privateAddress(value string) (netip.Addr, error) {
@@ -54,7 +56,7 @@ func privateAddress(value string) (netip.Addr, error) {
 
 func parsePairOptions(args []string) (pairOptions, error) {
 	var options pairOptions
-	var phone string
+	var phone, region string
 	flags := flag.NewFlagSet("pair", flag.ContinueOnError)
 	flags.StringVar(&options.receiveDir, "receive-dir", "", "automatically receive phone Share files into this directory")
 	flags.StringVar(&options.stateDir, "state-dir", "build/pairing", "private pairing state directory")
@@ -74,11 +76,18 @@ func parsePairOptions(args []string) (pairOptions, error) {
 	flags.BoolVar(&options.fileAccess, "file-access", false, "request phone file access for commands on the active session")
 	flags.BoolVar(&options.mirror, "mirror-native", false, "experimental native video-only H.264 preview using ffplay")
 	flags.BoolVar(&options.persistent, "persistent", false, "keep the authorized session running until stopped or disconnected")
+	flags.StringVar(&region, "region", "overseas", "phone edition: overseas or china")
+	flags.BoolVar(&options.account, "account", false, "connect a same-account phone on this LAN without a QR")
 	if err := flags.Parse(args); err != nil {
 		return options, err
 	}
 	if flags.NArg() != 0 {
 		return options, errors.New("pair takes flags only")
+	}
+	var regionErr error
+	options.region, regionErr = vivo.ParseRegion(region)
+	if regionErr != nil {
+		return options, regionErr
 	}
 	if options.duration <= 0 || options.duration > 24*time.Hour {
 		return options, errors.New("duration must be greater than zero and at most 24h")
@@ -177,7 +186,7 @@ func runPair(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := exec.LookPath("qrencode"); err != nil {
+	if _, err := exec.LookPath("qrencode"); err != nil && !options.account {
 		return errors.New("install qrencode before starting native QR pairing")
 	}
 	if options.mirror {
@@ -218,10 +227,7 @@ func runPair(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cloud, err := vivo.NewRendezvous(vivo.IndiaGateway, id, nil)
-	if err != nil {
-		return err
-	}
+	session.Region = options.region
 	dir, err := os.MkdirTemp(options.stateDir, "scan-")
 	if err != nil {
 		return errors.New("cannot create private test-session directory")
@@ -249,24 +255,48 @@ func runPair(ctx context.Context, args []string) error {
 	}
 	stage := func(name string) { emit(vivo.Event{Time: time.Now().UTC(), Stage: name}) }
 	fmt.Fprintln(os.Stderr, "Native QR pairing test. Event log:", filepath.Join(dir, "events.jsonl"))
-	if err := cloud.Begin(ctx, session); err != nil {
-		return err
-	}
-	uri, err := session.QR(vivo.IndiaGateway)
-	if err != nil {
-		return err
-	}
-	qrPath := filepath.Join(dir, "qr.png")
-	if err := writeQR(ctx, uri, qrPath); err != nil {
-		return err
-	}
-	defer os.Remove(qrPath) // Pairing tokens are not retained after this attempt.
-	fmt.Fprintln(os.Stderr, "Scan this image using the phone's Office Kit scanner:", qrPath)
-	fmt.Fprintln(os.Stderr, "QR expires:", session.ExpiresAt.Format(time.RFC3339))
-	emit(vivo.Event{Time: time.Now().UTC(), Stage: "qr_ready", QRPath: qrPath})
-	peer, err := cloud.Wait(ctx, session)
-	if err != nil {
-		return err
+	var peer vivo.Peer
+	if options.account {
+		account, err := loadAccount(options.stateDir)
+		if err != nil {
+			return err
+		}
+		session.AccountOpenID = account.OpenID
+		session.AutoConnect = true
+		if options.pin == "" {
+			options.trustScanned = true
+		}
+		stage("account_search")
+		link, err := connectAccountLAN(ctx, account, session, options.localIP, options.phone)
+		if err != nil {
+			return err
+		}
+		defer link.close()
+		peer = vivo.Peer{Addresses: []netip.Addr{link.phone}}
+	} else {
+		cloud, err := vivo.NewRendezvous(options.region.Gateway(), id, nil)
+		if err != nil {
+			return err
+		}
+		if err := cloud.Begin(ctx, session); err != nil {
+			return err
+		}
+		uri, err := session.QR(options.region.Gateway())
+		if err != nil {
+			return err
+		}
+		qrPath := filepath.Join(dir, "qr.png")
+		if err := writeQR(ctx, uri, qrPath); err != nil {
+			return err
+		}
+		defer os.Remove(qrPath) // Pairing tokens are not retained after this attempt.
+		fmt.Fprintln(os.Stderr, "Scan this image using the phone's Office Kit scanner:", qrPath)
+		fmt.Fprintln(os.Stderr, "QR expires:", session.ExpiresAt.Format(time.RFC3339))
+		emit(vivo.Event{Time: time.Now().UTC(), Stage: "qr_ready", QRPath: qrPath})
+		peer, err = cloud.Wait(ctx, session)
+		if err != nil {
+			return err
+		}
 	}
 	if peer.ConnectionID != "" {
 		session.ConnectionID = peer.ConnectionID
@@ -341,6 +371,7 @@ func runPair(ctx context.Context, args []string) error {
 	media := newNativeMedia(session, phoneAddress, options.trustScanned, options.pin, connected.Load, func(e vivo.Event) { emit(e) })
 	features.MainRequests = media.requests
 	features.MirrorPermissionState = media.mirrorPermission
+	features.DesktopPermissionState = media.desktopPermission
 	features.CameraMessage = media.cameraMessage
 	var fileAccess vivo.FileAccess
 	fileRequests := make(chan struct{}, 1)

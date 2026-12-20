@@ -28,7 +28,7 @@ def deliver(callback, *args):
 
 
 class Settings:
-    KEYS = {"phone", "manual_phone", "receive_dir", "clipboard", "notifications", "theme", "window_width", "window_height", "list_mode"}
+    KEYS = {"phone", "manual_phone", "receive_dir", "clipboard", "notifications", "theme", "window_width", "window_height", "list_mode", "region"}
 
     def __init__(self, path=None):
         self.path = Path(path) if path else Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home()/".config"))) / "vivo-office-kit/preferences.json"
@@ -176,7 +176,7 @@ class Backend:
             value, error = None, None
             try:
                 process = self._spawn(handle, list(args))
-                timeout = 4 if args and args[0]=="native-status" else 600 if args and args[0] in ("preview","download","upload") else 90
+                timeout = 4 if args and args[0]=="native-status" else 900 if args and args[0]=="account-login" else 600 if args and args[0] in ("preview","download","upload") else 90
                 output = self._read(handle, timeout, JSON_LIMIT)
                 code = process.wait(timeout=2)
                 value = json.loads(output)
@@ -194,15 +194,22 @@ class Backend:
         self.pool.submit(work)
         return handle
 
-    def pair(self, phone, trust, receive_dir, clipboard, notifications, on_event, on_exit):
+    def pairing_dir(self):
+        return Path(os.environ.get("XDG_DATA_HOME", str(Path.home()/".local/share"))) / "vivo-office-kit/pairing"
+
+    def pair(self, phone, trust, receive_dir, clipboard, notifications, on_event, on_exit, region="overseas", account=False):
+        if region not in ("overseas", "china"):
+            raise ValueError("Unknown pairing region")
         if self.owned: return self.pair_process
         handle = ProcessHandle()
         self.pair_process = handle
-        args = ["pair","--persistent","--receive-dir",str(receive_dir),"--state-dir",str(Path(os.environ.get("XDG_DATA_HOME",str(Path.home()/".local/share")))/"vivo-office-kit/pairing")]
+        args = ["pair","--persistent","--receive-dir",str(receive_dir),"--state-dir",str(self.pairing_dir())]
         if phone: args.extend(["--phone", phone])
         if trust: args.append("--trust-scanned-phone")
         if clipboard: args.append("--clipboard")
         if notifications: args.append("--notifications")
+        args.extend(["--region", region])
+        if account: args.append("--account")
         def work():
             code = 1
             try:

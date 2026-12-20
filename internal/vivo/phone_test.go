@@ -185,6 +185,19 @@ func TestPhoneRejectsUnknownOrChangedCertificateBeforeSendingToken(t *testing.T)
 	}
 }
 
+func TestPhoneReportsLockedScreen(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":"0007","msg":"screenLocked"}`)
+	}))
+	defer server.Close()
+	digest := sha256.Sum256(server.Certificate().Raw)
+	client, _ := newPhoneClient(server.URL, hex.EncodeToString(digest[:]))
+	_, err := client.Negotiate(context.Background(), &Session{Token: "secret"})
+	if !errors.Is(err, ErrPhoneLocked) {
+		t.Fatal("locked phone was not reported", err)
+	}
+}
+
 func TestPhoneRejectsUnsupportedVersionAndDoesNotFollowRedirects(t *testing.T) {
 	for _, response := range []string{`{"code":"0000","data":{"pcSuiteVersionCode":70006,"connBaseVersionCode":3134,"enpVer":1}}`, `{"code":"0000","data":{"pcSuiteVersionCode":70007,"connBaseVersionCode":3134,"enpVer":2}}`, `{"code":"denied","msg":"private-secret"}`} {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, response) }))

@@ -32,10 +32,23 @@ type ControlOptions struct {
 	CameraMessage          func([]byte)
 	IncomingFileMessage    func([]byte)
 	MirrorPermissionState  func(bool)
+	DesktopPermissionState func(bool)
 }
 
 func mirrorPermission(data []byte) (bool, bool) {
-	const prefix = "res_authrity"
+	return authPermission(data, "res_authrity")
+}
+
+func desktopPermission(data []byte) (bool, bool) {
+	text := string(data)
+	if strings.HasPrefix(text, "CONTINUE_OPEN_PC_MODE") {
+		rest := strings.TrimPrefix(strings.TrimPrefix(text, "CONTINUE_OPEN_PC_MODE"), ":")
+		return rest != "cancel", true
+	}
+	return authPermission(data, "pc_mode_authrity")
+}
+
+func authPermission(data []byte, prefix string) (bool, bool) {
 	if !strings.HasPrefix(string(data), prefix) {
 		return false, false
 	}

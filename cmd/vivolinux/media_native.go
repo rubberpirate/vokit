@@ -25,6 +25,8 @@ type nativeMedia struct {
 	requests        chan []byte
 	mirrorAuth      chan bool
 	mirrorAllowed   atomic.Bool
+	desktopAuth     chan bool
+	desktopAllowed  atomic.Bool
 	camera          vivo.CameraState
 	cameraMutex     sync.Mutex
 	cameraConfigSeq atomic.Uint64
@@ -36,12 +38,19 @@ type nativeMedia struct {
 }
 
 func newNativeMedia(s *vivo.Session, phone netip.Addr, firstUse bool, pin string, connected func() bool, event func(vivo.Event)) *nativeMedia {
-	return &nativeMedia{session: s, phone: phone, firstUse: firstUse, pin: pin, connected: connected, requests: make(chan []byte, 16), mirrorAuth: make(chan bool, 4), cameraChanged: make(chan struct{}, 1), event: event}
+	return &nativeMedia{session: s, phone: phone, firstUse: firstUse, pin: pin, connected: connected, requests: make(chan []byte, 16), mirrorAuth: make(chan bool, 4), desktopAuth: make(chan bool, 4), cameraChanged: make(chan struct{}, 1), event: event}
 }
 func (m *nativeMedia) mirrorPermission(allowed bool) {
 	m.mirrorAllowed.Store(allowed)
 	select {
 	case m.mirrorAuth <- allowed:
+	default:
+	}
+}
+func (m *nativeMedia) desktopPermission(allowed bool) {
+	m.desktopAllowed.Store(allowed)
+	select {
+	case m.desktopAuth <- allowed:
 	default:
 	}
 }
@@ -94,20 +103,29 @@ func (m *nativeMedia) serve(ctx context.Context, request service.MediaRequest, c
 	_ = channel.Info(map[string]string{"source": request.Source, "stage": "permission_wait"})
 	permissionCtx, done := context.WithTimeout(ctx, 60*time.Second)
 	defer done()
-	if request.Source == "screen" {
-		for len(m.mirrorAuth) > 0 {
-			<-m.mirrorAuth
+	if request.Source == "screen" || request.Source == "desktop" {
+		auth, requestAuth, denied := m.mirrorAuth, []byte("req_authrity"), "screen permission denied"
+		if request.Source == "desktop" {
+			auth, requestAuth, denied = m.desktopAuth, []byte("pc_mode_authrity:"), "desktop permission denied"
 		}
-		if err := m.send(permissionCtx, []byte("req_authrity")); err != nil {
+		for len(auth) > 0 {
+			<-auth
+		}
+		if err := m.send(permissionCtx, requestAuth); err != nil {
 			return err
 		}
 		select {
-		case allowed := <-m.mirrorAuth:
+		case allowed := <-auth:
 			if !allowed {
-				return errors.New("screen permission denied")
+				return errors.New(denied)
 			}
 		case <-permissionCtx.Done():
 			return permissionCtx.Err()
+		}
+		if request.Source == "desktop" {
+			if err := m.send(permissionCtx, []byte("CONTINUE_OPEN_PC_MODE:")); err != nil {
+				return err
+			}
 		}
 	} else {
 		if err := m.authorizeCamera(permissionCtx, request.Facing, request.Quality); err != nil {
@@ -132,6 +150,9 @@ func (m *nativeMedia) serve(ctx context.Context, request service.MediaRequest, c
 				return
 			case <-ticker.C:
 				if request.Source == "screen" && !m.mirrorAllowed.Load() {
+					return
+				}
+				if request.Source == "desktop" && !m.desktopAllowed.Load() {
 					return
 				}
 				if request.Source == "camera" {
@@ -168,7 +189,7 @@ func (m *nativeMedia) serve(ctx context.Context, request service.MediaRequest, c
 					}
 					continue
 				}
-				if request.Source != "screen" {
+				if request.Source != "screen" && request.Source != "desktop" {
 					continue
 				}
 				var event vivo.InputEvent
@@ -199,7 +220,11 @@ func (m *nativeMedia) serve(ctx context.Context, request service.MediaRequest, c
 		}
 		return vivo.CameraVideo(ctx, m.session, m.phone, options, channel, m.event)
 	}
-	return vivo.MirrorInteractive(ctx, m.session, m.phone, m.firstUse, m.pin, channel, vivo.MirrorOptions{Input: input, MaxSize: 1920, FrameRate: 60, EnableTiming: true, DeviceInfo: func(info vivo.MirrorInfo) { _ = channel.Info(info) }}, m.event)
+	maxSize := 1920
+	if request.Source == "desktop" {
+		maxSize = 2880
+	}
+	return vivo.MirrorInteractive(ctx, m.session, m.phone, m.firstUse, m.pin, channel, vivo.MirrorOptions{Input: input, MaxSize: maxSize, FrameRate: 60, EnableTiming: true, Desktop: request.Source == "desktop", DeviceInfo: func(info vivo.MirrorInfo) { _ = channel.Info(info) }}, m.event)
 }
 func decodeMediaInput(data []byte, target any) error {
 	decoder := json.NewDecoder(strings.NewReader(string(data)))

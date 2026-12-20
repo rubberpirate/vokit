@@ -82,6 +82,18 @@ class BackendTests(unittest.TestCase):
         finally:
             backend.close()
 
+    def test_account_pair_uses_region_without_qr_flags(self):
+        backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"arguments","account":"--account" in sys.argv,"region":sys.argv[sys.argv.index("--region")+1] if "--region" in sys.argv else ""}),flush=True)\n'))
+        events = []
+        try:
+            value, error = self.wait(lambda done: backend.pair("", True, str(self.root / "Receive files"), False, False, events.append, lambda code: done({"exit":code}, None), region="china", account=True))
+            self.assertIsNone(error)
+            self.assertEqual(value["exit"], 0)
+            self.assertTrue(events[0]["account"])
+            self.assertEqual(events[0]["region"], "china")
+        finally:
+            backend.close()
+
     def test_pair_events_and_receive_folder_survive_spaces(self):
         backend = Backend(self.cli('import sys,json\nprint(json.dumps({"stage":"control_connected","count":len(sys.argv)}),flush=True)\n'))
         events = []
@@ -166,7 +178,7 @@ class BatchDispatchTests(unittest.TestCase):
     def test_connect_opens_pairing_without_ip_or_trust_toggle(self):
         from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
         class Backend(_TestBackend):
-            def pair(self, *args): self.pair_arguments = args
+            def pair(self, *args, **kwargs): self.pair_arguments = args
         backend = Backend()
         app = Adw.Application(application_id="org.vokit.QRConnectTest")
         settings = _TestSettings()

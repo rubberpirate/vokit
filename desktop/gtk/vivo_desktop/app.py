@@ -165,6 +165,9 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.decoder = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vivo-thumbnail")
         self.media_panel = None
         self.mirror_window = None
+        self.desktop_window = None
+        self.account_logged_in = False
+        self.login_handle = None
         self.qr_dialog = None
         self.preview_busy = False
         self.transfer_busy = False
@@ -538,7 +541,17 @@ class OfficeWindow(Adw.ApplicationWindow):
         container.append(heading)
         page = Adw.PreferencesPage()
         page.add_css_class("settings-content")
-        connection = Adw.PreferencesGroup(title="Connect your phone", description="Scan the pairing QR in Office Kit and approve the connection on your phone. No IP address or vivo account is needed.")
+        connection = Adw.PreferencesGroup(title="Connect your phone", description="Sign in to the same vivo account as your phone to connect on this network, or scan the pairing QR in Office Kit.")
+        self.region_row = Adw.ComboRow(title="Phone region", model=Gtk.StringList.new(["Overseas", "China"]))
+        self.region_row.set_selected(1 if self.preferences.get("region") == "china" else 0)
+        self.region_row.connect("notify::selected", lambda *_: self._save_preferences())
+        connection.add(self.region_row)
+        self.account_row = Adw.ActionRow(title="vivo account", subtitle="Sign in to the same account as your phone to connect on this network.")
+        self.account_button = Gtk.Button(label="Sign in", valign=Gtk.Align.CENTER)
+        self.account_button.connect("clicked", lambda *_: self._account_action())
+        self.account_row.add_suffix(self.account_button)
+        connection.add(self.account_row)
+        self._refresh_account()
         advanced = Adw.ExpanderRow(title="Advanced connection", subtitle="Optional phone address override")
         self.phone_entry = Adw.EntryRow(title="Phone IP override (optional)", text=self.preferences.get("manual_phone", ""))
         advanced.add_row(self.phone_entry)
@@ -1064,6 +1077,8 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.media_panel.set_connected(self.connected)
         if self.mirror_window:
             self.mirror_window.set_connected(self.connected)
+        if self.desktop_window:
+            self.desktop_window.set_connected(self.connected)
         if hasattr(self.app, "update_tray"):
             self.app.update_tray()
 
@@ -1072,9 +1087,12 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.backend.disconnect()
             self.connection_status.set_text("Disconnecting…")
         else:
-            self._start_pair()
+            self._start_pair(account=self.account_logged_in)
 
-    def _start_pair(self):
+    def _region(self):
+        return "china" if getattr(self, "region_row", None) and self.region_row.get_selected() == 1 else "overseas"
+
+    def _start_pair(self, account=False):
         if self.owned or self.external_session:
             self.connection_status.set_text("Use the existing connection, or disconnect its owner before pairing again.")
             return
@@ -1094,12 +1112,12 @@ class OfficeWindow(Adw.ApplicationWindow):
         self._save_preferences()
         self.active_receive_directory = receive
         self.event_connected = False
-        self.connection_status.set_text("Creating a pairing QR…")
+        self.connection_status.set_text("Looking for your phone on this network…" if account else "Creating a pairing QR…")
         self.owned = True
         try:
             self.backend.pair(phone, True, receive,
                 self.clipboard_switch.get_active(), self.notification_switch.get_active(),
-                self._pair_event, self._pair_exited)
+                self._pair_event, self._pair_exited, region=self._region(), account=account)
         except (OSError, RuntimeError, ValueError):
             self.owned = False
             self.connection_status.set_text("The connection could not start. Check the installed backend.")
@@ -1179,7 +1197,8 @@ class OfficeWindow(Adw.ApplicationWindow):
         for key, value in (("manual_phone", self.phone_entry.get_text().strip()),
                            ("receive_dir", self.receive_entry.get_text().strip()),
                            ("clipboard", self.clipboard_switch.get_active()),
-                           ("notifications", self.notification_switch.get_active())):
+                           ("notifications", self.notification_switch.get_active()),
+                           ("region", self._region())):
             self.preferences.set(key, value)
         self.preferences.save()
 
@@ -1195,11 +1214,60 @@ class OfficeWindow(Adw.ApplicationWindow):
                                 "light": Adw.ColorScheme.FORCE_LIGHT,
                                 "system": Adw.ColorScheme.DEFAULT}.get(theme, Adw.ColorScheme.FORCE_DARK))
 
+    def _account_args(self, command):
+        args = [command, "--state-dir", str(self.backend.pairing_dir())]
+        if command == "account-login":
+            args.extend(["--region", self._region()])
+        return args
+
+    def _refresh_account(self):
+        def completed(value, error):
+            self.account_logged_in = bool(not error and value and value.get("logged_in"))
+            self.account_button.set_label("Sign out" if self.account_logged_in else "Sign in")
+            self.account_row.set_subtitle("Signed in. Use the same vivo account on your phone." if self.account_logged_in
+                else "Sign in to the same account as your phone to connect on this network.")
+        self.backend.call(self._account_args("account-status"), completed)
+
+    def _account_action(self):
+        if self.login_handle and not self.login_handle.finished.is_set():
+            self.login_handle.terminate()
+            return
+        logout = self.account_logged_in
+        self.account_button.set_sensitive(True)
+        self.account_button.set_label("Cancel sign-in" if not logout else "Sign out")
+        self.account_row.set_subtitle("Complete sign-in in the browser. It uses a separate temporary profile.")
+        def completed(value, error):
+            self.login_handle = None
+            self._refresh_account()
+            if error:
+                self.connection_status.set_text(error)
+        self.login_handle = self.backend.call(self._account_args("account-logout" if logout else "account-login"), completed)
+
     def _open_mirror(self, activation_token=""):
+        if not self.connected:
+            return
+        dialog = Adw.Dialog(title="Choose display", content_width=360)
+        content = box(True, 12)
+        for method in (content.set_margin_top, content.set_margin_bottom, content.set_margin_start, content.set_margin_end):
+            method(24)
+        for title, opener in (("Phone display", self._open_phone_display), ("Desktop mode", self._open_desktop)):
+            button = Gtk.Button(label=title)
+            def selected(_button, open_display=opener):
+                dialog.close()
+                open_display(activation_token)
+            button.connect("clicked", selected)
+            content.append(button)
+        dialog.set_child(content)
+        dialog.present(self)
+
+    def _open_phone_display(self, activation_token=""):
         if not self.connected:
             return
         try:
             from .media import MirrorWindow
+            if self.desktop_window:
+                self.desktop_window.stop()
+                self.desktop_window.set_visible(False)
             if self.mirror_window is None:
                 self.mirror_window = MirrorWindow(self.app, self.backend)
             self.mirror_window.set_connected(self.connected)
@@ -1209,6 +1277,24 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.mirror_window.start()
         except (ImportError, GLib.Error, RuntimeError):
             self.receipt.set_text("Phone mirroring is unavailable. Check the media connection and reconnect.")
+
+    def _open_desktop(self, activation_token=""):
+        if not self.connected:
+            return
+        try:
+            from .media import MirrorWindow
+            if self.mirror_window:
+                self.mirror_window.stop()
+                self.mirror_window.set_visible(False)
+            if self.desktop_window is None:
+                self.desktop_window = MirrorWindow(self.app, self.backend, mode="desktop")
+            self.desktop_window.set_connected(self.connected)
+            if activation_token:
+                self.desktop_window.set_startup_id(activation_token)
+            self.desktop_window.present()
+            self.desktop_window.start()
+        except (ImportError, GLib.Error, RuntimeError):
+            self.receipt.set_text("Desktop mode is unavailable. Check the media connection and reconnect.")
 
     def _open_camera(self):
         try:
@@ -1240,6 +1326,8 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.media_panel.stop()
         if self.mirror_window:
             self.mirror_window.stop()
+        if self.desktop_window:
+            self.desktop_window.stop()
         for viewer in tuple(self.viewers):
             viewer.close()
 
@@ -1293,9 +1381,8 @@ class OfficeApplication(Adw.Application):
         if not self.tray or not self.window:
             return
         window = self.window
-        mirror = window.mirror_window
-        session = mirror.panel.session if mirror else None
-        active = bool(session and not session.closed.is_set())
+        sessions = [window.mirror_window, window.desktop_window]
+        active = any(item and item.panel.session and not item.panel.session.closed.is_set() for item in sessions)
         self.tray.update(window.connected, window.owned and not window.connected,
                          window.device_title.get_text(), window.owned, active, window.external_session)
 
@@ -1309,9 +1396,10 @@ class OfficeApplication(Adw.Application):
         if action == "mirror":
             window._open_mirror(token)
         elif action == "stop-mirror":
-            if window.mirror_window:
-                window.mirror_window.stop()
-                window.mirror_window.set_visible(False)
+            for item in (window.mirror_window, window.desktop_window):
+                if item:
+                    item.stop()
+                    item.set_visible(False)
         elif action == "connection":
             if not window.owned:
                 window.present()
@@ -1447,6 +1535,9 @@ class _TestBackend:
         self.cli_path = "unused-test-backend"
         self.native_socket = self.media_socket = "unused-test-socket"
 
+    def pairing_dir(self):
+        return Path("/tmp/vokit-test-pairing")
+
     def call(self, args, done):
         self.calls.append(args)
         if args[0] == "native-status":
@@ -1457,9 +1548,13 @@ class _TestBackend:
             result = {"dataList": [{"fileName": name, "savePath": "/storage/emulated/0/Download/" + name,
                                     "fileSize": 145000 + index, "isDirectory": False}
                                    for index, name in enumerate(names)], "totalCount": 5}
+        elif args[0] == "account-status":
+            result = {"logged_in": False}
         else:
             result = None
         GLib.idle_add(lambda: done(result, None if result is not None else "test unavailable") or GLib.SOURCE_REMOVE)
+        handle = type("Handle", (), {"finished": type("Event", (), {"is_set": lambda self: True})(), "terminate": lambda self: None})()
+        return handle
 
     def close(self):
         self.closed = True

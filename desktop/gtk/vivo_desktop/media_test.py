@@ -132,10 +132,26 @@ class NativeMediaTests(unittest.TestCase):
         screen._commit(None, 'hello')
         self.assertEqual([event['keycode'] for event in inputs if event['kind'] == 'key'], [187, 187, 3, 3, 4, 4])
         self.assertEqual(inputs[-1], {'kind':'text', 'text':'hello'})
+        desktop = MediaPanel(backend, mode='desktop')
+        labels = []
+        child = desktop.get_first_child()
+        while child is not None:
+            if isinstance(child, Gtk.Box):
+                button = child.get_first_child()
+                while button is not None:
+                    labels.append(button.get_tooltip_text() or '')
+                    button = button.get_next_sibling()
+            child = child.get_next_sibling()
+        self.assertNotIn('Recents', labels)
+        self.assertNotIn('Home', labels)
+        self.assertNotIn('Back', labels)
         app = Adw.Application(application_id='org.vivo.MediaTest')
         app.register(None)
         window = MirrorWindow(app, backend)
         window.destroy()
+        desktop_window = MirrorWindow(app, backend, mode='desktop')
+        self.assertTrue(desktop_window.get_resizable())
+        desktop_window.destroy()
 
     def test_mirror_fits_portrait_and_landscape_without_empty_frame(self):
         from .media import Adw, MirrorWindow

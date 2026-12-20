@@ -28,6 +28,7 @@ type MirrorOptions struct {
 	MaxSize      int
 	FrameRate    int
 	EnableTiming bool
+	Desktop      bool
 }
 
 func MirrorInteractive(ctx context.Context, s *Session, address netip.Addr, firstUse bool, pin string, output io.Writer, options MirrorOptions, event func(Event)) error {
@@ -96,6 +97,16 @@ func mirrorVideoOptions(ctx context.Context, s *Session, base string, firstUse b
 	}
 	if options.FrameRate >= 1 && options.FrameRate <= 60 {
 		start["refresh_rate"] = options.FrameRate
+	}
+	if options.Desktop {
+		start["mirror_type"] = 1
+		start["app_package_name"] = ""
+		start["pc_version"] = "7.0.6"
+		start["video_width"] = 2880
+		start["video_height"] = 1620
+		if options.MaxSize < 640 {
+			start["max_size"] = 2880
+		}
 	}
 	payload, _ = json.Marshal(start)
 	writeCtx, stop := context.WithTimeout(ctx, 3*time.Second)

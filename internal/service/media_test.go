@@ -14,12 +14,12 @@ import (
 )
 
 func TestMediaRequestQualityValidation(t *testing.T) {
-	for _, r := range []MediaRequest{{Source: "screen"}, {Source: "camera", Facing: "rear"}, {Source: "camera", Facing: "front", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "1080p"}, {Source: "camera", Facing: "rear", AudioProbe: true}, {Source: "camera", Facing: "rear", Microphone: true}} {
+	for _, r := range []MediaRequest{{Source: "screen"}, {Source: "desktop"}, {Source: "camera", Facing: "rear"}, {Source: "camera", Facing: "front", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "1080p"}, {Source: "camera", Facing: "rear", AudioProbe: true}, {Source: "camera", Facing: "rear", Microphone: true}} {
 		if !validMediaRequest(r) {
 			t.Fatal("valid source rejected")
 		}
 	}
-	for _, r := range []MediaRequest{{Source: "screen", Quality: "720p"}, {Source: "screen", Facing: "front"}, {Source: "camera", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "4k"}, {Source: "camera", Facing: "other"}, {Source: "other"}, {Source: "screen", AudioProbe: true}, {Source: "screen", Microphone: true}} {
+	for _, r := range []MediaRequest{{Source: "screen", Quality: "720p"}, {Source: "screen", Facing: "front"}, {Source: "desktop", Facing: "front"}, {Source: "camera", Quality: "720p"}, {Source: "camera", Facing: "rear", Quality: "4k"}, {Source: "camera", Facing: "other"}, {Source: "other"}, {Source: "screen", AudioProbe: true}, {Source: "screen", Microphone: true}} {
 		if validMediaRequest(r) {
 			t.Fatal("invalid source accepted")
 		}

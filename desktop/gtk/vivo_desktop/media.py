@@ -424,7 +424,7 @@ class MediaSession:
                             if info.get('microphone_available') is False and self.audio:
                                 self.audio.close()
                                 self.audio = None
-                            if not quality_sent and self.mode == 'screen' and info.get('video_width', 0) > 0 and info.get('video_height', 0) > 0:
+                            if not quality_sent and self.mode in ('screen', 'desktop') and info.get('video_width', 0) > 0 and info.get('video_height', 0) > 0:
                                 self.send({'kind':'quality', 'quality':self.quality})
                                 quality_sent = True
                         if info.get('error'):
@@ -494,14 +494,15 @@ class MediaPanel(Gtk.Box):
         self.point = None
         self.origin = (0, 0)
         self.screen_quality = '720p'
+        interactive = mode in ('screen', 'desktop')
         picture_type = MirrorPicture if mode == 'screen' else Gtk.Picture
         self.picture = picture_type(can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN, hexpand=True, vexpand=True)
         self.geometry_changed = None
-        self.picture.set_focusable(mode == 'screen')
-        self.picture.update_property([Gtk.AccessibleProperty.LABEL], ['Live phone screen. Tap, swipe or type.' if mode == 'screen' else 'Live phone camera'])
-        self.frame = Gtk.AspectFrame(ratio=720 / 1560 if mode == 'screen' else 16 / 9, obey_child=False, hexpand=True, vexpand=True)
+        self.picture.set_focusable(interactive)
+        self.picture.update_property([Gtk.AccessibleProperty.LABEL], ['Live phone desktop. Tap, swipe or type.' if mode == 'desktop' else 'Live phone screen. Tap, swipe or type.' if mode == 'screen' else 'Live phone camera'])
+        self.frame = Gtk.AspectFrame(ratio=2880 / 1620 if mode == 'desktop' else 720 / 1560 if mode == 'screen' else 16 / 9, obey_child=False, hexpand=True, vexpand=True)
         self.frame.set_child(self.picture)
-        self.frame.add_css_class('phone-screen' if mode == 'screen' else 'camera-preview')
+        self.frame.add_css_class('phone-screen' if interactive else 'camera-preview')
         self.frame.set_overflow(Gtk.Overflow.HIDDEN)
         self.status = Gtk.Label(label='Connect the phone to start.', xalign=0, wrap=True)
         self.status.add_css_class('dim-label')
@@ -543,16 +544,17 @@ class MediaPanel(Gtk.Box):
             self.append(self.microphone)
         else:
             self._input_controllers()
-            row = Gtk.Box(homogeneous=True, spacing=12)
-            for icon, label, code in [('view-list-symbolic', 'Recents', 187), ('go-home-symbolic', 'Home', 3), ('go-previous-symbolic', 'Back', 4)]:
-                row.append(_button(icon, label, lambda button, key=code: self._navigate(key)))
-            self.append(row)
+            if mode == 'screen':
+                row = Gtk.Box(homogeneous=True, spacing=12)
+                for icon, label, code in [('view-list-symbolic', 'Recents', 187), ('go-home-symbolic', 'Home', 3), ('go-previous-symbolic', 'Back', 4)]:
+                    row.append(_button(icon, label, lambda button, key=code: self._navigate(key)))
+                self.append(row)
         self.append(self.status)
         self.set_connected(False)
 
     def _set_status(self, text):
         self.status.set_text(text)
-        self.status.set_visible(self.mode != 'screen' or text != 'Live')
+        self.status.set_visible(self.mode not in ('screen', 'desktop') or text != 'Live')
         self.status.set_tooltip_text(text)
         self._update_controls()
         return False
@@ -637,7 +639,7 @@ class MediaPanel(Gtk.Box):
                 self.session.send({'kind':'quality', 'quality':quality})
 
     def _send(self, event):
-        if self.connected and self.mode == 'screen' and self.session:
+        if self.connected and self.mode in ('screen', 'desktop') and self.session:
             self.session.send(event)
 
     def _navigate(self, code):
@@ -727,15 +729,22 @@ class MediaPanel(Gtk.Box):
 
 
 class MirrorWindow(Adw.Window):
-    def __init__(self, app, backend):
-        super().__init__(application=app, title='Phone mirror', resizable=False)
+    def __init__(self, app, backend, mode='screen'):
+        super().__init__(application=app, title='Phone desktop' if mode == 'desktop' else 'Phone mirror', resizable=mode == 'desktop')
+        self.mode = mode
         self.set_size_request(0, 0)
-        self.panel = MediaPanel(backend, mode='screen')
-        self.panel.geometry_changed = self._fit_phone
-        self.panel.frame.set_vexpand(False)
-        self.panel.frame.set_hexpand(False)
-        self.panel.frame.set_halign(Gtk.Align.CENTER)
-        self.panel.frame.set_valign(Gtk.Align.START)
+        self.panel = MediaPanel(backend, mode=mode)
+        if mode == 'desktop':
+            self.panel.frame.set_vexpand(True)
+            self.panel.frame.set_hexpand(True)
+            self.panel.frame.set_halign(Gtk.Align.FILL)
+            self.panel.frame.set_valign(Gtk.Align.FILL)
+        else:
+            self.panel.geometry_changed = self._fit_phone
+            self.panel.frame.set_vexpand(False)
+            self.panel.frame.set_hexpand(False)
+            self.panel.frame.set_halign(Gtk.Align.CENTER)
+            self.panel.frame.set_valign(Gtk.Align.START)
         self.panel.set_spacing(4)
         self.panel.set_margin_start(4)
         self.panel.set_margin_end(4)
@@ -771,7 +780,8 @@ class MirrorWindow(Adw.Window):
         toolbar.set_content(self.panel)
         self.set_content(toolbar)
         self.connect('close-request', self._close)
-        self._fit_phone(720, 1560)
+        if mode != 'desktop':
+            self._fit_phone(720, 1560)
 
     def _fit_phone(self, width, height):
         display = self.get_display()
@@ -795,6 +805,8 @@ class MirrorWindow(Adw.Window):
         self.actions.lookup_action('start').set_enabled(connected)
 
     def start(self):
+        if self.mode == 'desktop':
+            self.fullscreen()
         self.panel.start()
 
     def stop(self):
