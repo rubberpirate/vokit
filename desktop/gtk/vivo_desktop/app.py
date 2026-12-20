@@ -1,6 +1,8 @@
 """Native GTK desktop shell. Phone operations remain in the existing Go backend."""
 from __future__ import annotations
 
+from .backend import Autostart
+
 import argparse
 import base64
 from collections import deque
@@ -167,6 +169,7 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.mirror_window = None
         self.desktop_window = None
         self.account_logged_in = False
+        self.auto_connect_started = False
         self.login_handle = None
         self.qr_dialog = None
         self.preview_busy = False
@@ -572,6 +575,13 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.receive_entry.connect("notify::text", lambda *_: self._save_preferences())
         receive.add(self.receive_entry)
         page.add(receive)
+        startup = Adw.PreferencesGroup(title="Startup")
+        self.autostart = Autostart()
+        self.autostart_switch = Adw.SwitchRow(title="Start VOkit automatically",
+            subtitle="Start VOkit in the background when you sign in.", active=self.autostart.enabled())
+        self.autostart_switch.connect("notify::active", self._autostart_changed)
+        startup.add(self.autostart_switch)
+        page.add(startup)
         appearance = Adw.PreferencesGroup(title="Appearance")
         self.theme_row = Adw.ComboRow(title="Theme", model=Gtk.StringList.new(["Dark", "Follow system", "Light"]))
         self.theme_row.set_selected({"dark": 0, "system": 1, "light": 2}.get(self.preferences.get("theme", "dark"), 0))
@@ -1208,6 +1218,16 @@ class OfficeWindow(Adw.ApplicationWindow):
         self.preferences.save()
         self._apply_theme(theme)
 
+    def _autostart_changed(self, current, _param):
+        try:
+            self.autostart.set_enabled(current.get_active())
+            current.set_subtitle("Start VOkit in the background when you sign in.")
+        except OSError as error:
+            current.handler_block_by_func(self._autostart_changed)
+            current.set_active(self.autostart.enabled())
+            current.handler_unblock_by_func(self._autostart_changed)
+            current.set_subtitle("Could not change startup settings: " + str(error))
+
     def _apply_theme(self, theme):
         style = Adw.StyleManager.get_default()
         style.set_color_scheme({"dark": Adw.ColorScheme.FORCE_DARK,
@@ -1226,7 +1246,14 @@ class OfficeWindow(Adw.ApplicationWindow):
             self.account_button.set_label("Sign out" if self.account_logged_in else "Sign in")
             self.account_row.set_subtitle("Signed in. Use the same vivo account on your phone." if self.account_logged_in
                 else "Sign in to the same account as your phone to connect on this network.")
+            self._auto_connect()
         self.backend.call(self._account_args("account-status"), completed)
+
+    def _auto_connect(self):
+        if self.auto_connect_started or not self.account_logged_in or self.owned or self.connected or self.external_session or self.shutting_down:
+            return
+        self.auto_connect_started = True
+        self._start_pair(account=True)
 
     def _account_action(self):
         if self.login_handle and not self.login_handle.finished.is_set():
@@ -1346,6 +1373,7 @@ class OfficeApplication(Adw.Application):
         self.window = None
         self.test_exit = 0
         self.tray = None
+        self.start_in_background = False
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -1374,7 +1402,11 @@ class OfficeApplication(Adw.Application):
         return self.window
 
     def do_activate(self):
-        self._ensure_window().present()
+        window = self._ensure_window()
+        if self.start_in_background:
+            self.start_in_background = False
+        else:
+            window.present()
         self.update_tray()
 
     def update_tray(self):
@@ -1566,9 +1598,18 @@ class _TestBackend:
 def main(argv=None):
     parser = argparse.ArgumentParser(description="VOkit native GTK desktop")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--background", action="store_true", help="start without showing the window")
     parser.add_argument("files", nargs="*", help="Local files to send to the connected phone")
     options = parser.parse_args(argv)
+    if options.background and options.files:
+        parser.error("--background cannot be combined with files")
     app = OfficeApplication(_TestBackend(), _TestSettings(), testing=True) if options.self_test else OfficeApplication()
+    if options.background:
+        app.start_in_background = True
+        if not app.register(None):
+            return 1
+        if app.get_is_remote():
+            return 0
     code = app.run([sys.argv[0]] + [Gio.File.new_for_commandline_arg(path).get_uri() for path in options.files])
     return app.test_exit or code
 

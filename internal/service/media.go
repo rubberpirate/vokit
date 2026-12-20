@@ -187,8 +187,6 @@ func serveMediaConnection(parent context.Context, conn *net.UnixConn, handler fu
 			case commands <- copyData:
 			case <-ctx.Done():
 				return
-			default:
-				return
 			}
 		}
 	}()

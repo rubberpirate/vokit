@@ -59,6 +59,34 @@ def picture_point(x, y, area_width, area_height, width, height, clamp=False):
     return min(width - 1, max(0, int(x + 1e-7))), min(height - 1, max(0, int(y + 1e-7)))
 
 
+# Touchpad deltas arrive in pixels; keep one step near a short finger move.
+SURFACE_SCROLL_PIXELS = 28
+
+
+def scroll_ticks(dx, dy, remainder, limit=4):
+    remainder[0] -= dx
+    remainder[1] -= dy
+    ticks = []
+    while len(ticks) < limit and (abs(remainder[0]) >= 1 or abs(remainder[1]) >= 1):
+        horizontal = 0 if abs(remainder[0]) < 1 else (1 if remainder[0] > 0 else -1)
+        vertical = 0 if abs(remainder[1]) < 1 else (1 if remainder[1] > 0 else -1)
+        remainder[0] -= horizontal
+        remainder[1] -= vertical
+        ticks.append((horizontal, vertical))
+    return ticks
+
+
+def pinch_points(cx, cy, scale, width, height):
+    scale = min(4.0, max(0.25, float(scale)))
+    half = max(12.0, min(width, height) * 0.08 * scale)
+    left = (min(width - 1, max(0, int(round(cx - half)))), min(height - 1, max(0, int(round(cy)))))
+    right = (min(width - 1, max(0, int(round(cx + half)))), min(height - 1, max(0, int(round(cy)))))
+    if left == right:
+        right = (min(width - 1, left[0] + 1), left[1])
+        left = (max(0, right[0] - 1), right[1])
+    return left, right
+
+
 def _push(source, data):
     buffer = Gst.Buffer.new_allocate(None, len(data), None)
     buffer.fill(0, data)
@@ -493,6 +521,10 @@ class MediaPanel(Gtk.Box):
         self.pressed = False
         self.point = None
         self.origin = (0, 0)
+        self.hover = None
+        self.scroll_remainder = [0.0, 0.0]
+        self.pinching = False
+        self.pinch = None
         self.screen_quality = '720p'
         interactive = mode in ('screen', 'desktop')
         picture_type = MirrorPicture if mode == 'screen' else Gtk.Picture
@@ -656,6 +688,8 @@ class MediaPanel(Gtk.Box):
         self._send({'kind':'pointer', 'action':action, 'buttons':1, 'x':point[0], 'y':point[1], 'width':width, 'height':height})
 
     def _drag_begin(self, gesture, x, y):
+        if self.pinching:
+            return
         point = self._position(x, y)
         if point is None or not self.session:
             return
@@ -671,25 +705,100 @@ class MediaPanel(Gtk.Box):
                 self._pointer('move', self.point)
 
     def _release(self, *_):
+        if self.pinching:
+            self._pinch_end()
         if self.pressed and self.decoder and self.point:
             self._pointer('up', self.point)
         self.pressed = False
 
+    def _event_point(self, event=None, clamp=False):
+        if event is not None:
+            ok, x, y = event.get_position()
+            if ok:
+                self.hover = (x, y)
+                point = self._position(x, y, clamp)
+                if point:
+                    return point
+        if self.hover:
+            return self._position(*self.hover, clamp)
+        return None
+
     def _scroll(self, controller, dx, dy):
-        event = controller.get_current_event()
-        if not event:
-            return False
-        position = event.get_position()
-        point = self._position(*position[-2:])
+        point = self._event_point(controller.get_current_event())
         if not point or not self.decoder:
             return False
         width, height = self.decoder.geometry
-        horizontal, vertical = int(-dx), int(-dy)
-        for index in range(min(8, max(abs(horizontal), abs(vertical)))):
+        if controller.get_unit() == Gdk.ScrollUnit.SURFACE:
+            dx, dy = dx / SURFACE_SCROLL_PIXELS, dy / SURFACE_SCROLL_PIXELS
+        for horizontal, vertical in scroll_ticks(dx, dy, self.scroll_remainder):
             self._send({'kind':'scroll', 'x':point[0], 'y':point[1], 'width':width, 'height':height,
-                'hscroll':(1 if horizontal > 0 else -1) if index < abs(horizontal) else 0,
-                'vscroll':(1 if vertical > 0 else -1) if index < abs(vertical) else 0})
+                'hscroll':horizontal, 'vscroll':vertical})
         return True
+
+    def _send_touch(self, action, index, points):
+        if not self.decoder:
+            return
+        width, height = self.decoder.geometry
+        self._send({'kind':'touch', 'action':action, 'index':index, 'width':width, 'height':height,
+            'points':[{'id':i, 'x':point[0], 'y':point[1]} for i, point in enumerate(points)]})
+
+    def _pinch_start(self, x, y):
+        point = self._position(x, y, True)
+        if point is None or not self.session or not self.decoder:
+            return False
+        if self.pressed:
+            self.pressed = False
+            if self.point:
+                self._pointer('up', self.point)
+        self.picture.grab_focus()
+        width, height = self.decoder.geometry
+        left, right = pinch_points(point[0], point[1], 1.0, width, height)
+        self.pinching = True
+        self.pinch = {'center': point, 'width': width, 'height': height, 'left': left, 'right': right}
+        self._send_touch('down', 0, [left])
+        self._send_touch('pointer-down', 1, [left, right])
+        return True
+
+    def _pinch_update(self, scale):
+        if not self.pinch:
+            return
+        center, width, height = self.pinch['center'], self.pinch['width'], self.pinch['height']
+        left, right = pinch_points(center[0], center[1], scale, width, height)
+        self.pinch['left'], self.pinch['right'] = left, right
+        self._send_touch('move', 0, [left, right])
+
+    def _pinch_end(self):
+        pinch = self.pinch
+        self.pinch = None
+        self.pinching = False
+        if pinch:
+            self._send_touch('pointer-up', 1, [pinch['left'], pinch['right']])
+            self._send_touch('up', 0, [pinch['left']])
+
+    def _legacy(self, controller, event=None):
+        # PyGObject passes None for the event argument; read the live event from the controller.
+        if event is None:
+            event = controller.get_current_event()
+        if event is None or event.get_event_type() != Gdk.EventType.TOUCHPAD_PINCH:
+            return False
+        phase = event.get_gesture_phase()
+        if phase == Gdk.TouchpadGesturePhase.BEGIN:
+            ok, x, y = event.get_position()
+            return bool(ok and self._pinch_start(x, y))
+        if not self.pinching:
+            return False
+        if phase == Gdk.TouchpadGesturePhase.UPDATE:
+            self._pinch_update(event.get_pinch_scale())
+            return True
+        if phase in (Gdk.TouchpadGesturePhase.END, Gdk.TouchpadGesturePhase.CANCEL):
+            self._pinch_end()
+            return True
+        return False
+
+    def _zoom_begin(self, gesture, *_):
+        ok, x, y = gesture.get_bounding_box_center()
+        if ok:
+            self._pinch_start(x, y)
 
     def _commit(self, context, text):
         text = text.replace('\r', '\n')
@@ -712,9 +821,21 @@ class MediaPanel(Gtk.Box):
         drag.connect('drag-end', lambda gesture, x, y: (self._drag_update(gesture, x, y), self._release()))
         drag.connect('cancel', self._release)
         self.picture.add_controller(drag)
-        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES | Gtk.EventControllerScrollFlags.DISCRETE)
+        motion = Gtk.EventControllerMotion()
+        motion.connect('motion', lambda controller, x, y: setattr(self, 'hover', (x, y)))
+        self.picture.add_controller(motion)
+        scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
         scroll.connect('scroll', self._scroll)
         self.picture.add_controller(scroll)
+        zoom = Gtk.GestureZoom()
+        zoom.connect('begin', self._zoom_begin)
+        zoom.connect('scale-changed', lambda gesture, scale: self._pinch_update(scale))
+        zoom.connect('end', lambda gesture, sequence: self._pinch_end())
+        zoom.connect('cancel', lambda gesture, sequence: self._pinch_end())
+        self.picture.add_controller(zoom)
+        legacy = Gtk.EventControllerLegacy()
+        legacy.connect('event', self._legacy)
+        self.picture.add_controller(legacy)
         im = Gtk.IMMulticontext()
         im.set_client_widget(self.picture)
         im.connect('commit', self._commit)

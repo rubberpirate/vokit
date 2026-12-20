@@ -6,7 +6,84 @@ import threading
 import unittest
 
 from gi.repository import GLib
-from .backend import Backend, Settings
+from .backend import Autostart, Backend, Settings
+
+
+class AutostartTests(unittest.TestCase):
+    def test_enable_disable_and_existing_desktop_setting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / "VOkit with spaces"
+            executable.write_text("#!/bin/sh\n")
+            executable.chmod(0o755)
+            startup = Autostart(root / "autostart", executable)
+            self.assertFalse(startup.enabled())
+            startup.set_enabled(True)
+            self.assertTrue(startup.enabled())
+            self.assertIn('Exec="' + str(executable) + '" --background', startup.path.read_text())
+            startup.path.write_text(startup.path.read_text() + "Hidden=true\n")
+            self.assertFalse(startup.enabled())
+            startup.set_enabled(True)
+            self.assertTrue(startup.enabled())
+            startup.set_enabled(False)
+            self.assertFalse(startup.path.exists())
+
+    def test_background_activation_keeps_window_hidden_until_opened(self):
+        from unittest.mock import Mock
+        from .app import OfficeApplication, _TestBackend, _TestSettings
+        app = OfficeApplication(_TestBackend(), _TestSettings(), testing=True)
+        window = Mock()
+        app._ensure_window = Mock(return_value=window)
+        app.update_tray = Mock()
+        app.start_in_background = True
+        app.do_activate()
+        window.present.assert_not_called()
+        app.do_activate()
+        window.present.assert_called_once()
+
+    def test_unmanaged_and_symlink_entries_are_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / "vokit"
+            executable.write_text("#!/bin/sh\n")
+            executable.chmod(0o755)
+            startup = Autostart(root, executable)
+            startup.path.write_text("[Desktop Entry]\nName=Other\n")
+            for enabled in (True, False):
+                with self.assertRaises(OSError): startup.set_enabled(enabled)
+            self.assertIn("Name=Other", startup.path.read_text())
+            startup.path.unlink()
+            startup.path.symlink_to(executable)
+            with self.assertRaises(OSError): startup.set_enabled(True)
+            self.assertEqual(executable.read_text(), "#!/bin/sh\n")
+
+    def test_settings_switch_recovers_from_write_failure(self):
+        from unittest.mock import patch
+        from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            executable = root / "vokit"
+            executable.write_text("#!/bin/sh\n")
+            executable.chmod(0o755)
+            startup = Autostart(root / "autostart", executable)
+            app = Adw.Application(application_id="org.vokit.AutostartTest")
+            app.backend, app.settings = _TestBackend(), _TestSettings()
+            app.register(None)
+            with patch("vivo_desktop.app.Autostart", return_value=startup):
+                window = OfficeWindow(app)
+            try:
+                window.autostart_switch.set_active(True)
+                self.assertTrue(startup.enabled())
+                with patch.object(startup, "set_enabled", side_effect=OSError("test failure")):
+                    window.autostart_switch.set_active(False)
+                self.assertTrue(window.autostart_switch.get_active())
+                self.assertIn("test failure", window.autostart_switch.get_subtitle())
+                window.autostart_switch.set_active(False)
+                self.assertFalse(startup.enabled())
+            finally:
+                window.shutdown()
+                window.destroy()
+                app.backend.close()
 
 
 class BackendTests(unittest.TestCase):
@@ -193,6 +270,32 @@ class BatchDispatchTests(unittest.TestCase):
             self.assertEqual(backend.pair_arguments[0], "")
             self.assertTrue(backend.pair_arguments[1])
             self.assertNotIn("trust", settings.values)
+        finally:
+            window.shutdown()
+            window.destroy()
+            backend.close()
+
+    def test_signed_in_launch_reconnects_without_connect_click(self):
+        from .app import Adw, OfficeWindow, _TestBackend, _TestSettings
+        class Backend(_TestBackend):
+            def call(self, args, done):
+                if args[0] == "account-status":
+                    self.calls.append(args)
+                    GLib.idle_add(lambda: done({"logged_in": True}, None) or GLib.SOURCE_REMOVE)
+                    return type("Handle", (), {"finished": type("Event", (), {"is_set": lambda self: True})(), "terminate": lambda self: None})()
+                super().call(args, done)
+            def pair(self, *args, **kwargs):
+                self.pair_arguments = args
+                self.pair_kwargs = kwargs
+        backend = Backend()
+        app = Adw.Application(application_id="org.vokit.AutoConnectTest")
+        app.backend, app.settings = backend, _TestSettings()
+        app.register(None)
+        window = OfficeWindow(app)
+        try:
+            self.assertTrue(self.spin(lambda: getattr(backend, "pair_kwargs", None) is not None))
+            self.assertTrue(backend.pair_kwargs.get("account"))
+            self.assertTrue(window.owned)
         finally:
             window.shutdown()
             window.destroy()

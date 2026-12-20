@@ -194,16 +194,14 @@ func (m *nativeMedia) serve(ctx context.Context, request service.MediaRequest, c
 				}
 				var event vivo.InputEvent
 				if decodeMediaInput(data, &event) != nil {
-					return
+					continue
 				}
 				if _, err := vivo.EncodeInput(event, 0); err != nil {
-					return
+					continue
 				}
 				select {
 				case input <- event:
 				case <-ctx.Done():
-					return
-				default:
 					return
 				}
 			}

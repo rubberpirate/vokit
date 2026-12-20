@@ -20,6 +20,71 @@ JSON_LIMIT = 1024 * 1024
 EVENT_LIMIT = 2 * 1024 * 1024
 
 
+class Autostart:
+    """Manage this application's per-user XDG autostart entry."""
+    MARKER = "X-VOkit-Managed"
+
+    def __init__(self, directory=None, executable=None):
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        if not config.is_absolute():
+            config = Path.home() / ".config"
+        self.path = Path(directory) / "io.github.vivolinux.OfficeKit.desktop" if directory else config / "autostart/io.github.vivolinux.OfficeKit.desktop"
+        bindir = Path(os.environ.get("VIVOLINUX_BIN_DIR", str(Path(sys.argv[0]).resolve().parent)))
+        self.executable = Path(executable) if executable else bindir / "vokit"
+
+    def _managed(self):
+        try:
+            info = self.path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 65536:
+                return False
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read(self.path, encoding="utf-8")
+            return parser.getboolean("Desktop Entry", self.MARKER, fallback=False)
+        except (OSError, ValueError, UnicodeError, configparser.Error):
+            return False
+
+    def enabled(self):
+        if not self._managed():
+            return False
+        try:
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read(self.path, encoding="utf-8")
+            return not parser.getboolean("Desktop Entry", "Hidden", fallback=False)
+        except (OSError, ValueError, UnicodeError, configparser.Error):
+            return False
+
+    def _command(self):
+        command = '"' + "".join("\\" + c if c in '\\"`$' else c for c in str(self.executable.absolute())) + '"'
+        return command.replace("\\", "\\\\").replace("%", "%%")
+
+    def _write(self, content):
+        fd, temporary = tempfile.mkstemp(prefix=".vokit-autostart-", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            try: os.unlink(temporary)
+            except FileNotFoundError: pass
+
+    def set_enabled(self, enabled):
+        exists = os.path.lexists(self.path)
+        if exists and not self._managed():
+            raise OSError("The existing startup entry is not managed by VOkit.")
+        if not enabled:
+            if exists:
+                self.path.unlink()
+            return
+        if not self.executable.is_file() or not os.access(self.executable, os.X_OK) or any(c in str(self.executable) for c in "\r\n"):
+            raise OSError("The VOkit executable could not be found.")
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        content = ("[Desktop Entry]\nType=Application\nName=VOkit\n"
+                   f"Exec={self._command()} --background\nX-VOkit-Managed=true\n")
+        self._write(content)
+
+
 def deliver(callback, *args):
     def invoke():
         callback(*args)

@@ -8,7 +8,7 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from .media import FramedRecords, picture_point, MediaSession
+from .media import FramedRecords, picture_point, MediaSession, scroll_ticks, pinch_points, SURFACE_SCROLL_PIXELS
 
 
 class MediaProtocolTests(unittest.TestCase):
@@ -28,6 +28,19 @@ class MediaProtocolTests(unittest.TestCase):
         self.assertEqual(picture_point(400, 300, 800, 600, 720, 1560), (360, 780))
         self.assertEqual(picture_point(-10, 700, 800, 600, 720, 1560, True), (0, 1559))
         self.assertIsNone(picture_point(0, 0, 0, 0, 0, 0))
+
+    def test_smooth_scroll_accumulates_touchpad_deltas(self):
+        remainder = [0.0, 0.0]
+        self.assertEqual(scroll_ticks(0.4, 0.0, remainder), [])
+        self.assertEqual(scroll_ticks(0.7, -1.2, remainder), [(-1, 1)])
+        self.assertEqual(scroll_ticks(0.0, -0.8, remainder), [(0, 1)])
+        surface = [0.0, 0.0]
+        self.assertEqual(scroll_ticks(14 / SURFACE_SCROLL_PIXELS, 0, surface), [])
+        self.assertEqual(scroll_ticks(14 / SURFACE_SCROLL_PIXELS, 0, surface), [(-1, 0)])
+        left, right = pinch_points(100, 50, 1.0, 2880, 1620)
+        self.assertLess(left[0], 100)
+        self.assertGreater(right[0], 100)
+        self.assertEqual(left[1], 50)
 
     def test_private_session_quality_and_input(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -133,6 +146,22 @@ class NativeMediaTests(unittest.TestCase):
         self.assertEqual([event['keycode'] for event in inputs if event['kind'] == 'key'], [187, 187, 3, 3, 4, 4])
         self.assertEqual(inputs[-1], {'kind':'text', 'text':'hello'})
         desktop = MediaPanel(backend, mode='desktop')
+        flags = None
+        controller = desktop.picture.observe_controllers()
+        for index in range(controller.get_n_items()):
+            item = controller.get_item(index)
+            if isinstance(item, Gtk.EventControllerScroll):
+                flags = item.get_flags()
+        self.assertIsNotNone(flags)
+        self.assertFalse(flags & Gtk.EventControllerScrollFlags.DISCRETE)
+        legacy = None
+        controllers = desktop.picture.observe_controllers()
+        for index in range(controllers.get_n_items()):
+            item = controllers.get_item(index)
+            if isinstance(item, Gtk.EventControllerLegacy):
+                legacy = item
+        self.assertIsNotNone(legacy)
+        self.assertFalse(desktop._legacy(legacy, None))
         labels = []
         child = desktop.get_first_child()
         while child is not None:

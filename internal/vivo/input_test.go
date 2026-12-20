@@ -118,6 +118,27 @@ func TestEncodeInputNavigation(t *testing.T) {
 	}
 }
 
+func TestEncodeInputTouchPinch(t *testing.T) {
+	data, err := EncodeInput(InputEvent{Kind: "touch", Action: "pointer-down", Index: 1, Width: 2880, Height: 1620, Points: []InputPoint{{ID: 0, X: 100, Y: 200}, {ID: 1, X: 180, Y: 200}}}, 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Action, PointerCount, SessionID, Source, VideoWidth, VideoHeight int
+		PointerCoords                                                    []struct{ X, Y float64 }
+		PointerProperties                                                []struct{ ID, ToolType int }
+	}
+	if !strings.HasPrefix(string(data), "TOUCH_EVENT:") || json.Unmarshal(data[len("TOUCH_EVENT:"):], &got) != nil {
+		t.Fatalf("touch prefix: %s", data)
+	}
+	if got.Action != 5|(1<<8) || got.PointerCount != 2 || got.SessionID != 11 || got.Source != 4098 || got.VideoWidth != 2880 || got.VideoHeight != 1620 || len(got.PointerCoords) != 2 || got.PointerCoords[1].X != 180 || got.PointerProperties[1].ID != 1 || got.PointerProperties[0].ToolType != 1 {
+		t.Fatalf("unexpected touch payload: %+v", got)
+	}
+	if _, err := EncodeInput(InputEvent{Kind: "touch", Action: "down", Width: 100, Height: 100, Points: []InputPoint{{ID: 0, X: 100, Y: 10}}}, 0); err == nil {
+		t.Fatal("out of range touch accepted")
+	}
+}
+
 func TestEncodeInputRejectsInvalid(t *testing.T) {
 	base := InputEvent{Kind: "pointer", Action: "down", Buttons: 1, Width: 720, Height: 1560}
 	cases := []InputEvent{{}, {Kind: "pointer", Action: "cancel", Width: 1, Height: 1}, {Kind: "text", Text: ""}, {Kind: "text", Text: string([]byte{0xff})}, {Kind: "text", Text: "a\x00b"}, {Kind: "text", Text: strings.Repeat("x", 4097)}, {Kind: "key", Action: "down", KeyCode: 26}, {Kind: "key", Action: "move", KeyCode: 3}, {Kind: "key", Action: "down", KeyCode: 3, MetaState: 1}, {Kind: "scroll", Width: 1, Height: 1}, {Kind: "scroll", Width: 1, Height: 1, HScroll: 120}}
