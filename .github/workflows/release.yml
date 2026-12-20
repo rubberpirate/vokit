@@ -41,7 +41,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cat > /tmp/vokit-release-notes.md <<'EOF'
-          Native Linux companion for compatible vivo phones, with QR pairing, file transfers, media streaming, clipboard sync, phone mirroring and camera sharing. Includes a background tray icon with connection status and shortcuts.
+          Native Linux companion for compatible vivo phones, with QR pairing, China and overseas vivo-account LAN connect, file transfers, media streaming, clipboard sync, phone mirroring with phone display or desktop mode, and camera sharing. Includes a background tray icon, launch reconnect, and optional autostart.
 
           **Downloads**
 
@@ -51,7 +51,7 @@ jobs:
 
           Webcam output additionally needs v4l2loopback and matching kernel headers. See the README for setup and supported system requirements.
 
-          This is an early prerelease. Vivo-account login, Notes/cloud sync and Remote PC are incomplete. Phone microphone sharing and notification handoff need further device testing. The release was built and tested on Arch Linux x86_64; compatibility with every laptop or vivo phone is not established.
+          This is an early prerelease. Notes/cloud sync and Remote PC are incomplete. Phone microphone sharing and notification handoff need further device testing. The release was built and tested on Arch Linux x86_64; compatibility with every laptop or vivo phone is not established.
           EOF
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease \
             --title "VOkit $GITHUB_REF_NAME" --notes-file /tmp/vokit-release-notes.md \
